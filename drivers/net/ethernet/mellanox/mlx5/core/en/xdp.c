@@ -912,6 +912,8 @@ int mlx5e_xdp_xmit(struct net_device *dev, int n, struct xdp_frame **frames,
 					dma_unmap_single(sq->pdev, dma_arr[j],
 							 skb_frag_size(&xdptxdf.sinfo->frags[j]),
 							 DMA_TO_DEVICE);
+				dma_unmap_single(sq->pdev, xdptxd->dma_addr,
+						 xdptxd->len, DMA_TO_DEVICE);
 				goto out;
 			}
 		}
