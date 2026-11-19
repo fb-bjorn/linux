@@ -361,9 +361,12 @@ static void xsk_mp_drop_pend(struct xsk_mp *mp, struct xdp_sock *xs)
 		XDP_RX_CHUNK_RETURNED;
 }
 
-/* The socket takes a buffer of @niov at the next RX descriptor */
-static void xsk_mp_take_buf(struct xsk_mp *mp, struct xdp_sock *xs,
-			    struct net_iov *niov)
+/* The socket takes a buffer of @niov at the next RX descriptor. Inlined
+ * into the fast path and the general one, each per packet.
+ */
+static __always_inline void xsk_mp_take_buf(struct xsk_mp *mp,
+					    struct xdp_sock *xs,
+					    struct net_iov *niov)
 {
 	if (mp->pend != niov) {
 		xsk_mp_drop_pend(mp, xs);
@@ -940,10 +943,10 @@ static struct net_iov *xsk_mp_niov(struct xsk_mp *mp, netmem_ref netmem)
 
 /* Puts the buffers of a packet on the RX ring, one descriptor each, with
  * the metadata of the program in front of the first. Returns 0 if the socket
- * took them.
+ * took them. Out of line: most packets take xsk_mp_rcv_one().
  */
-static int xsk_mp_rcv(struct xsk_mp *mp, struct xdp_sock *xs,
-		      struct xdp_buff *xdp)
+static noinline int xsk_mp_rcv(struct xsk_mp *mp, struct xdp_sock *xs,
+			       struct xdp_buff *xdp)
 {
 	u32 i, n, k, len, hlen, nr_frags = 0, headroom;
 	struct skb_shared_info *sinfo;
@@ -1053,6 +1056,46 @@ void xsk_mp_flush(struct xsk_mp *mp, struct xdp_sock *xs)
 	xsk_mp_flush_returned(mp);
 }
 
+/* The common packet: one RX buffer and no metadata. Touches neither the
+ * net_iov nor the shared info, but for the count of each chunk once per
+ * run. Returns false for the general path, which also accounts for drops.
+ */
+static bool xsk_mp_rcv_one(struct xsk_mp *mp, struct xdp_sock *xs,
+			   struct xdp_buff *xdp)
+{
+	struct net_iov *niov;
+	u64 addr;
+	u32 len;
+
+	if (xdp_buff_has_frags(xdp))
+		return false;
+
+	addr = (u8 *)xdp->data - (u8 *)mp->area.xdp_vaddr;
+	len = xdp->data_end - xdp->data;
+	if (addr >= (u64)mp->area.num_niovs << PAGE_SHIFT || !len ||
+	    (addr & ~PAGE_MASK) + len > PAGE_SIZE)
+		return false;
+
+	/* Metadata of the program sits in front of the data, in the same
+	 * chunk, so a buffer that carries it needs nothing else
+	 */
+	if (xdp->data_meta < xdp->data) {
+		u64 metalen = (u8 *)xdp->data - (u8 *)xdp->data_meta;
+
+		if (metalen > (addr & ~PAGE_MASK))
+			return false;
+	}
+	niov = &mp->area.niovs[addr >> PAGE_SHIFT];
+
+	/* Room as xsk_mp_rcv() keeps it for one buffer */
+	if (unlikely(xskq_prod_nb_free(xs->rx, mp->owed + 3) < mp->owed + 3))
+		return false;
+
+	xsk_mp_take_buf(mp, xs, niov);
+	__xskq_prod_reserve_desc(xs->rx, addr, len, 0);
+	return true;
+}
+
 /**
  * xsk_mp_redirect - deliver an XDP-only buffer to a socket of its queue
  * @xdp: XDP-only buffer, see xdp_buff_is_xdp_only()
@@ -1089,9 +1132,11 @@ int xsk_mp_redirect(struct xdp_buff *xdp, enum bpf_map_type map_type,
 	if (unlikely(!xs || (map_type == BPF_MAP_TYPE_XSKMAP && xs != fwd)))
 		return -EINVAL;
 
-	err = xsk_mp_rcv(mp, xs, xdp);
-	if (err)
-		return err;
+	if (!xsk_mp_rcv_one(mp, xs, xdp)) {
+		err = xsk_mp_rcv(mp, xs, xdp);
+		if (err)
+			return err;
+	}
 
 	if (!xs->flush_node.prev)
 		list_add(&xs->flush_node, bpf_net_ctx_get_xskmap_flush_list());
