@@ -317,8 +317,8 @@ static void xsk_mp_publish(struct xsk_mp *mp, struct xdp_sock *xs)
 
 /* Drops the references of the buffers the socket took from one chunk. Only
  * the owner of the queue changes the count of a chunk that delivers to the
- * socket, so this needs no atomic. Inlined into the run ends, each per
- * packet.
+ * socket, so this needs no atomic. Inlined into the fast path and the run
+ * ends, each per packet.
  */
 static __always_inline void xsk_mp_drop_pend(struct xsk_mp *mp,
 					     struct xdp_sock *xs)
@@ -362,9 +362,12 @@ static __always_inline void xsk_mp_drop_pend(struct xsk_mp *mp,
 		XDP_RX_CHUNK_RETURNED;
 }
 
-/* The socket takes a buffer of @niov at the next RX descriptor */
-static void xsk_mp_take_buf(struct xsk_mp *mp, struct xdp_sock *xs,
-			    struct net_iov *niov)
+/* The socket takes a buffer of @niov at the next RX descriptor. Inlined
+ * into the fast path and the general one, each per packet.
+ */
+static __always_inline void xsk_mp_take_buf(struct xsk_mp *mp,
+					    struct xdp_sock *xs,
+					    struct net_iov *niov)
 {
 	if (mp->pend != niov) {
 		xsk_mp_drop_pend(mp, xs);
@@ -883,10 +886,10 @@ static struct net_iov *xsk_mp_niov(struct xsk_mp *mp, netmem_ref netmem)
 
 /* Puts the buffers of a packet on the RX ring, one descriptor each, with
  * the metadata of the program in front of the first. Returns 0 if the socket
- * took them.
+ * took them. Out of line: most packets take xsk_mp_rcv_one().
  */
-static int xsk_mp_rcv(struct xsk_mp *mp, struct xdp_sock *xs,
-		      struct xdp_buff *xdp)
+static noinline int xsk_mp_rcv(struct xsk_mp *mp, struct xdp_sock *xs,
+			       struct xdp_buff *xdp)
 {
 	u32 i, n, k, len, hlen, nr_frags = 0, headroom;
 	unsigned int shift = mp->xa.shift;
@@ -998,6 +1001,49 @@ void xsk_mp_flush(struct xsk_mp *mp, struct xdp_sock *xs)
 	xsk_mp_flush_returned(mp);
 }
 
+/* The common packet: one RX buffer, and any metadata in front of its data
+ * in the same chunk. Touches no shared info, and the net_iovs only once
+ * per run of a chunk, when a run ends and the next starts. Returns false
+ * for the general path, which also accounts for drops.
+ */
+static bool xsk_mp_rcv_one(struct xsk_mp *mp, struct xdp_sock *xs,
+			   struct xdp_buff *xdp)
+{
+	unsigned int shift = mp->xa.shift;
+	struct net_iov *niov;
+	u64 addr;
+	u32 len;
+
+	if (xdp_buff_has_frags(xdp))
+		return false;
+
+	/* One chunk holds the buffer: its first and last byte share an index */
+	addr = (u8 *)xdp->data - (u8 *)mp->xa.vaddr;
+	len = xdp->data_end - xdp->data;
+	if (addr >= mp->xa.vsize || !len ||
+	    (addr ^ (addr + len - 1)) >> shift)
+		return false;
+
+	/* Metadata of the program sits in front of the data, in the same
+	 * chunk, so a buffer that carries it needs nothing else
+	 */
+	if (xdp->data_meta < xdp->data) {
+		u64 metalen = (u8 *)xdp->data - (u8 *)xdp->data_meta;
+
+		if (metalen > (addr & (BIT_ULL(shift) - 1)))
+			return false;
+	}
+	niov = &mp->xa.area.niovs[addr >> shift];
+
+	/* Room as xsk_mp_rcv() keeps it for one buffer */
+	if (unlikely(xskq_prod_nb_free(xs->rx, mp->owed + 3) < mp->owed + 3))
+		return false;
+
+	xsk_mp_take_buf(mp, xs, niov);
+	__xskq_prod_reserve_desc(xs->rx, addr, len, 0);
+	return true;
+}
+
 /**
  * xsk_mp_redirect - deliver an AF_XDP provider buffer to a socket of its queue
  * @xdp: AF_XDP provider buffer, see xdp_buff_is_xsk_umem()
@@ -1043,9 +1089,11 @@ int xsk_mp_redirect(struct xdp_buff *xdp)
 		return -EINVAL;
 	}
 
-	err = xsk_mp_rcv(mp, xs, xdp);
-	if (err)
-		return err;
+	if (!xsk_mp_rcv_one(mp, xs, xdp)) {
+		err = xsk_mp_rcv(mp, xs, xdp);
+		if (err)
+			return err;
+	}
 
 	if (!xs->flush_node.prev)
 		list_add(&xs->flush_node, bpf_net_ctx_get_xskmap_flush_list());
