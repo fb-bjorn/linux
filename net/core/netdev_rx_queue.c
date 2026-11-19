@@ -125,6 +125,7 @@ bool netif_rxq_has_mp(struct net_device *dev, unsigned int rxq_idx)
 		return __netif_get_rx_queue(dev, rxq_idx)->mp_params.mp_priv;
 	return false;
 }
+EXPORT_SYMBOL(netif_rxq_has_mp);
 
 static int netdev_rx_queue_reconfig(struct net_device *dev,
 				    unsigned int rxq_idx,
