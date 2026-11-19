@@ -671,10 +671,10 @@ static __always_inline struct net_iov *xsk_sink_niov(struct xsk_sink *sink,
 
 /* Puts the buffers of a packet on the RX ring, one descriptor each, with
  * the metadata of the program in front of the first. Returns 0 if the socket
- * took them.
+ * took them. Out of line: most packets take xsk_sink_rcv_one().
  */
-static int xsk_sink_rcv(struct xsk_sink *sink, struct xdp_sock *xs,
-			struct xdp_buff *xdp)
+static noinline int xsk_sink_rcv(struct xsk_sink *sink, struct xdp_sock *xs,
+				 struct xdp_buff *xdp)
 {
 	struct net_iov *niov, *hniov = NULL, *empty = NULL;
 	u32 i, n, len, hlen, nr_frags = 0, headroom;
@@ -774,6 +774,36 @@ void xsk_sink_flush(struct xsk_sink *sink)
 	xsk_sink_give_back(sink, xs);
 }
 
+/* The common packet: one RX buffer and no metadata. Touches neither the
+ * net_iov nor the shared info, but for the count of each chunk once per
+ * run. Returns false for the general path, which also accounts for drops.
+ */
+static __always_inline bool xsk_sink_rcv_one(struct xsk_sink *sink,
+					     struct xdp_sock *xs,
+					     struct xdp_buff *xdp)
+{
+	struct net_iov *niov;
+	u64 addr;
+	u32 len;
+
+	if (xdp->data_meta < xdp->data || xdp_buff_has_frags(xdp))
+		return false;
+
+	addr = (u8 *)xdp->data - (u8 *)sink->area.xdp_vaddr;
+	len = xdp->data_end - xdp->data;
+	if (addr >= (u64)sink->area.num_niovs << PAGE_SHIFT || !len ||
+	    (addr & ~PAGE_MASK) + len > PAGE_SIZE)
+		return false;
+	niov = &sink->area.niovs[addr >> PAGE_SHIFT];
+
+	if (unlikely(!xskq_prod_nb_free(xs->rx, 1)))
+		return false;
+
+	xsk_sink_take_buf(sink, xs, niov);
+	__xskq_prod_reserve_desc(xs->rx, addr, len, 0);
+	return true;
+}
+
 /**
  * xsk_sink_redirect - deliver a sink buffer to a socket of its queue
  * @xdp: sink buffer, see xdp_buff_is_sink()
@@ -810,9 +840,11 @@ int xsk_sink_redirect(struct xdp_buff *xdp, enum bpf_map_type map_type,
 	if (unlikely(!xs || (map_type == BPF_MAP_TYPE_XSKMAP && xs != fwd)))
 		return -EINVAL;
 
-	err = xsk_sink_rcv(sink, xs, xdp);
-	if (err)
-		return err;
+	if (!xsk_sink_rcv_one(sink, xs, xdp)) {
+		err = xsk_sink_rcv(sink, xs, xdp);
+		if (err)
+			return err;
+	}
 
 	if (!xs->flush_node.prev)
 		list_add(&xs->flush_node, bpf_net_ctx_get_xskmap_flush_list());
