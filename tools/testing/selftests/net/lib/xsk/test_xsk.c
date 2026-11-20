@@ -316,6 +316,7 @@ static u64 umem_alloc_buffer(struct xsk_umem_info *umem)
 static void umem_reset_alloc(struct xsk_umem_info *umem)
 {
 	umem->next_buffer = 0;
+	umem->drv_tx_pair = false;
 }
 
 static int enable_busy_poll(struct xsk_socket_info *xsk)
@@ -831,6 +832,27 @@ static u64 pkt_get_addr(struct pkt *pkt, struct xsk_umem_info *umem)
 	if (!pkt->valid)
 		return pkt->offset;
 	return pkt->offset + umem_alloc_buffer(umem);
+}
+
+/* Explicit return: two short packets share a chunk, the second at its
+ * middle, so that TX descriptors point into chunks as RX ones do
+ */
+static u64 pkt_get_addr_drv(struct pkt *pkt, struct xsk_umem_info *umem,
+			    struct pkt_stream *pkt_stream, u32 nb_frags)
+{
+	if (!opt_tx_explicit_return || !pkt->valid || pkt->offset ||
+	    nb_frags > 1 || pkt_stream->verbatim ||
+	    pkt->len > umem->frame_size / 2) {
+		umem->drv_tx_pair = false;
+		return pkt_get_addr(pkt, umem);
+	}
+
+	umem->drv_tx_pair = !umem->drv_tx_pair;
+	if (umem->drv_tx_pair)
+		umem->drv_tx_first = pkt_get_addr(pkt, umem);
+	else
+		return umem->drv_tx_first + umem->frame_size / 2;
+	return umem->drv_tx_first;
 }
 
 static void pkt_stream_cancel(struct pkt_stream *pkt_stream)
@@ -1717,7 +1739,8 @@ static int __send_pkts(struct ifobject *ifobject, struct xsk_socket_info *xsk,
 		while (nb_frags_left--) {
 			struct xdp_desc *tx_desc = xsk_ring_prod__tx_desc(&xsk->tx, idx + i);
 
-			tx_desc->addr = pkt_get_addr(pkt, umem);
+			tx_desc->addr = pkt_get_addr_drv(pkt, umem, pkt_stream,
+							 nb_frags);
 			if (pkt_stream->verbatim) {
 				tx_desc->len = pkt->len;
 				tx_desc->options = pkt->options;
@@ -3574,7 +3597,8 @@ int testapp_tx_queue_consumer(struct test_spec *test)
 {
 	int nr_packets;
 
-	if (test->mode == TEST_MODE_ZC) {
+	/* TX with explicit return may be zero copy */
+	if (test->mode == TEST_MODE_ZC || opt_tx_explicit_return) {
 		ksft_print_msg("Can not run TX_QUEUE_CONSUMER test for ZC mode\n");
 		return TEST_SKIP;
 	}

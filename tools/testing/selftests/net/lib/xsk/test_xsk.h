@@ -129,6 +129,9 @@ struct xsk_umem_info {
 	u32 comp_size;
 	u32 tx_metadata_len;
 	bool unaligned_mode;
+	/* Explicit return: chunk whose middle the next short TX packet takes */
+	u64 drv_tx_first;
+	bool drv_tx_pair;
 };
 
 #define XSK_CAP_UNALIGNED        (1U << 0)
