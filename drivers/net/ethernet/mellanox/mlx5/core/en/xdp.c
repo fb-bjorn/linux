@@ -969,6 +969,13 @@ void mlx5e_xdp_rx_poll_complete(struct mlx5e_rq *rq)
 
 	mlx5e_xmit_xdp_doorbell(xdpsq);
 
+	/* Regular RQs flush after reposting, see mlx5e_napi_poll() */
+	if (rq->xsk_pool)
+		mlx5e_xdp_rx_flush(rq);
+}
+
+void mlx5e_xdp_rx_flush(struct mlx5e_rq *rq)
+{
 	if (test_bit(MLX5E_RQ_FLAG_XDP_REDIRECT, rq->flags)) {
 		xdp_do_flush();
 		__clear_bit(MLX5E_RQ_FLAG_XDP_REDIRECT, rq->flags);
