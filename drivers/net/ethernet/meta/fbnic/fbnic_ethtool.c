@@ -401,8 +401,8 @@ fbnic_set_ringparam(struct net_device *netdev, struct ethtool_ringparam *ring,
 		 * the device opens, which would then fail
 		 */
 		if (fbnic_bdq_pages(ring->rx_mini_pending,
-				    ring->rx_jumbo_pending) >
-		    fbnic_bdq_pages(fbn->hpq_size, fbn->ppq_size) &&
+				    ring->rx_jumbo_pending, PAGE_SIZE) >
+		    fbnic_bdq_pages(fbn->hpq_size, fbn->ppq_size, PAGE_SIZE) &&
 		    fbnic_has_xdp_only_mp(netdev)) {
 			NL_SET_ERR_MSG_MOD(extack,
 					   "Cannot grow the BDQs while the device is down and a queue has an XDP-only memory provider");

@@ -186,9 +186,9 @@ static inline u16 fbnic_bd_page_count(const struct fbnic_ring *bdq)
 	return 1U << bdq->bd_page_shift;
 }
 
-static inline u32 fbnic_bdq_pages(u32 hpq_size, u32 ppq_size)
+static inline u32 fbnic_bdq_pages(u32 hpq_size, u32 ppq_size, u32 page_size)
 {
-	u32 shift = ilog2(PAGE_SIZE / FBNIC_BD_PAGE_SIZE);
+	u32 shift = ilog2(page_size / FBNIC_BD_PAGE_SIZE);
 
 	return (hpq_size >> shift) + (ppq_size >> shift);
 }
