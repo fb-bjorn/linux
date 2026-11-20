@@ -1663,10 +1663,17 @@ void fbnic_free_napi_vectors(struct fbnic_net *fbn)
 			fbnic_free_napi_vector(fbn, fbn->napi[i]);
 }
 
+static u8 fbnic_bdq_page_shift(u32 page_size)
+{
+	return ilog2(page_size / FBNIC_BD_PAGE_SIZE);
+}
+
 static int
 fbnic_alloc_qt_page_pools(struct fbnic_net *fbn, struct fbnic_q_triad *qt,
 			  unsigned int rxq_idx, u32 rx_page_size)
 {
+	bool hds = netif_rxq_has_unreadable_mp(fbn->netdev, rxq_idx);
+	u8 shift = fbnic_bdq_page_shift(rx_page_size);
 	struct page_pool_params pp_params = {
 		.order = 0,
 		.flags = PP_FLAG_DMA_MAP |
@@ -1695,12 +1702,23 @@ fbnic_alloc_qt_page_pools(struct fbnic_net *fbn, struct fbnic_q_triad *qt,
 	if (pp_params.pool_size > 32768)
 		pp_params.pool_size = 32768;
 
+	/* Without header split, both rings take pages of the queue's size
+	 * from one pool: a memory provider may ask for larger pages
+	 */
+	if (!hds) {
+		if (fbn->hpq_size >> shift < 4)
+			return -EINVAL;
+		pp_params.order = get_order(rx_page_size);
+		pp_params.max_len = rx_page_size;
+		pp_params.pool_size >>= shift;
+	}
+
 	pp = page_pool_create(&pp_params);
 	if (IS_ERR(pp))
 		return PTR_ERR(pp);
 
 	qt->sub0.page_pool = pp;
-	if (netif_rxq_has_unreadable_mp(fbn->netdev, rxq_idx)) {
+	if (hds) {
 		pp_params.order = get_order(rx_page_size);
 		pp_params.max_len = rx_page_size;
 		pp_params.flags |= PP_FLAG_ALLOW_UNREADABLE_NETMEM;
@@ -1719,11 +1737,6 @@ fbnic_alloc_qt_page_pools(struct fbnic_net *fbn, struct fbnic_q_triad *qt,
 err_destroy_sub0:
 	page_pool_destroy(qt->sub0.page_pool);
 	return PTR_ERR(pp);
-}
-
-static u8 fbnic_bdq_page_shift(u32 page_size)
-{
-	return ilog2(page_size / FBNIC_BD_PAGE_SIZE);
 }
 
 static void fbnic_bdq_set_page_size(struct fbnic_ring *bdq, u32 page_size)
@@ -2142,6 +2155,8 @@ static int fbnic_alloc_rx_qt_resources(struct fbnic_net *fbn,
 	if (err)
 		return err;
 
+	fbnic_bdq_set_page_size(&qt->sub0,
+				PAGE_SIZE << qt->sub0.page_pool->p.order);
 	fbnic_bdq_set_page_size(&qt->sub1, rx_page_size);
 
 	err = xdp_rxq_info_reg(&qt->xdp_rxq, fbn->netdev, qt->cmpl.q_idx,
