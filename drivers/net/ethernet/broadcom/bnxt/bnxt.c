@@ -965,14 +965,14 @@ static bool bnxt_separate_head_pool(struct bnxt_rx_ring_info *rxr)
 
 static netmem_ref __bnxt_alloc_rx_netmem(struct bnxt *bp, dma_addr_t *mapping,
 					 struct bnxt_rx_ring_info *rxr,
-					 unsigned int *offset,
-					 gfp_t gfp)
+					 unsigned int size,
+					 unsigned int *offset, gfp_t gfp)
 {
 	netmem_ref netmem;
 
-	if (rxr->rx_page_size < PAGE_SIZE) {
+	if (size < PAGE_SIZE << rxr->page_pool->p.order) {
 		netmem = page_pool_alloc_frag_netmem(rxr->page_pool, offset,
-						     rxr->rx_page_size, gfp);
+						     size, gfp);
 	} else {
 		netmem = page_pool_alloc_netmems(rxr->page_pool, gfp);
 		*offset = 0;
@@ -1010,7 +1010,9 @@ int bnxt_alloc_rx_data(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 	if (BNXT_RX_PAGE_MODE(bp)) {
 		unsigned int offset;
 		netmem_ref netmem =
-			__bnxt_alloc_rx_netmem(bp, &mapping, rxr, &offset, gfp);
+			__bnxt_alloc_rx_netmem(bp, &mapping, rxr,
+					       bnxt_rx_head_size(rxr), &offset,
+					       gfp);
 
 		if (!netmem)
 			return -ENOMEM;
@@ -1080,7 +1082,8 @@ static int bnxt_alloc_rx_netmem(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 	dma_addr_t mapping;
 	netmem_ref netmem;
 
-	netmem = __bnxt_alloc_rx_netmem(bp, &mapping, rxr, &offset, gfp);
+	netmem = __bnxt_alloc_rx_netmem(bp, &mapping, rxr, rxr->rx_page_size,
+					&offset, gfp);
 	if (!netmem)
 		return -ENOMEM;
 
@@ -1198,9 +1201,9 @@ static struct sk_buff *bnxt_rx_multi_page_skb(struct bnxt *bp,
 		return NULL;
 	}
 	dma_addr -= bp->rx_dma_offset;
-	dma_sync_single_for_cpu(&bp->pdev->dev, dma_addr, rxr->rx_page_size,
-				bp->rx_dir);
-	skb = napi_build_skb(frag_start, rxr->rx_page_size);
+	dma_sync_single_for_cpu(&bp->pdev->dev, dma_addr,
+				bnxt_rx_head_size(rxr), bp->rx_dir);
+	skb = napi_build_skb(frag_start, bnxt_rx_head_size(rxr));
 	if (!skb) {
 		struct page *new_page;
 
@@ -1240,8 +1243,8 @@ static struct sk_buff *bnxt_rx_page_skb(struct bnxt *bp,
 		return NULL;
 	}
 	dma_addr -= bp->rx_dma_offset;
-	dma_sync_single_for_cpu(&bp->pdev->dev, dma_addr, rxr->rx_page_size,
-				bp->rx_dir);
+	dma_sync_single_for_cpu(&bp->pdev->dev, dma_addr,
+				bnxt_rx_head_size(rxr), bp->rx_dir);
 
 	if (unlikely(!payload))
 		payload = eth_get_headlen(bp->dev, data_ptr, len);
@@ -1254,7 +1257,7 @@ static struct sk_buff *bnxt_rx_page_skb(struct bnxt *bp,
 
 	skb_mark_for_recycle(skb);
 	off = (void *)data_ptr - page_address(page);
-	skb_add_rx_frag(skb, 0, page, off, len, rxr->rx_page_size);
+	skb_add_rx_frag(skb, 0, page, off, len, bnxt_rx_head_size(rxr));
 	memcpy(skb->data - NET_IP_ALIGN, data_ptr - NET_IP_ALIGN,
 	       payload + NET_IP_ALIGN);
 
@@ -4006,11 +4009,11 @@ static int bnxt_alloc_rx_page_pool(struct bnxt *bp,
 	struct page_pool_params pp = { 0 };
 	struct page_pool *pool;
 
+	pp.order = get_order(rxr->rx_page_size);
 	pp.pool_size = bnxt_rx_agg_ring_fill_level(bp, rxr) / agg_size_fac;
 	if (BNXT_RX_PAGE_MODE(bp))
-		pp.pool_size += bp->rx_ring_size / rx_size_fac;
+		pp.pool_size += bp->rx_ring_size / rx_size_fac >> pp.order;
 
-	pp.order = get_order(rxr->rx_page_size);
 	pp.nid = numa_node;
 	pp.netdev = bp->dev;
 	pp.dev = &bp->pdev->dev;
