@@ -900,6 +900,8 @@ struct bnxt_sw_tx_bd {
 	union {
 		u16			rx_prod;
 		u16			txts_prod;
+		/* Descriptors of a BNXT_XSK_TX batch */
+		u16			xsk_descs;
 	};
 	struct tso_dma_map_completion_state sw_gso_cstate;
 };

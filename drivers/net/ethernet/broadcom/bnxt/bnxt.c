@@ -3528,9 +3528,10 @@ static void bnxt_free_one_tx_ring_skbs(struct bnxt *bp,
 		struct sk_buff *skb;
 		int j, last;
 
+		/* A batch completes at its head; its other BDs own nothing */
 		if (idx < bp->tx_nr_rings_xdp &&
 		    tx_buf->action == BNXT_XSK_TX) {
-			xsk_tx_completed(tx_buf->xsk_pool, 1);
+			xsk_tx_completed(tx_buf->xsk_pool, tx_buf->xsk_descs);
 			tx_buf->action = 0;
 			tx_buf->xsk_pool = NULL;
 			i++;

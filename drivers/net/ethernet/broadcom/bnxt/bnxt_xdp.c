@@ -125,13 +125,13 @@ static void __bnxt_xmit_xdp_redirect(struct bnxt *bp,
 void bnxt_xsk_tx(struct bnxt *bp, struct bnxt_napi *bnapi)
 {
 	struct bnxt_tx_ring_info *txr = bnapi->tx_ring[0];
+	u32 i, n, bds, flags, len, heads;
 	struct bnxt_sw_tx_bd *tx_buf;
 	struct xsk_buff_pool *pool;
-	u32 i, n, bds, flags, len;
 	struct xdp_desc *desc;
 	struct tx_bd *txbd;
 	dma_addr_t dma;
-	u16 prod;
+	u16 head, prod;
 
 	pool = xsk_mp_tx_pool(bnapi->rx_ring->page_pool);
 	if (!pool || READ_ONCE(txr->dev_state) == BNXT_DEV_STATE_CLOSING)
@@ -140,17 +140,20 @@ void bnxt_xsk_tx(struct bnxt *bp, struct bnxt_napi *bnapi)
 	/* bnxt_xdp_xmit() of any CPU may share the ring */
 	spin_lock(&txr->xdp_tx_lock);
 	n = xsk_mp_tx_peek(pool, bnxt_tx_avail(bp, txr));
+	head = txr->tx_prod;
 	/* A BD per descriptor. Only the last packet asks for a completion:
 	 * it moves the consumer past the packets before it.
 	 */
-	for (i = 0, bds = 0; i < n; i++) {
+	for (i = 0, bds = 0, heads = 0; i < n; i++) {
 		desc = &pool->tx_descs[i];
+		/* An empty head takes no BD */
+		if (!bds && !desc->len) {
+			heads++;
+			continue;
+		}
 		dma = xsk_buff_raw_get_dma(pool, desc->addr);
 		xsk_buff_raw_dma_sync_for_device(pool, dma, desc->len);
 		prod = txr->tx_prod;
-		tx_buf = &txr->tx_buf_ring[RING_TX(bp, prod)];
-		tx_buf->action = BNXT_XSK_TX;
-		tx_buf->xsk_pool = pool;
 		txbd = &txr->tx_desc_ring[TX_RING(bp, prod)][TX_IDX(prod)];
 		flags = desc->len << TX_BD_LEN_SHIFT;
 		if (!bds) {
@@ -172,6 +175,12 @@ void bnxt_xsk_tx(struct bnxt *bp, struct bnxt_napi *bnapi)
 	}
 
 	if (n) {
+		/* The first software BD stands for the batch */
+		tx_buf = &txr->tx_buf_ring[RING_TX(bp, head)];
+		tx_buf->action = BNXT_XSK_TX;
+		tx_buf->xsk_pool = pool;
+		tx_buf->nr_frags = n - heads - 1;
+		tx_buf->xsk_descs = n;
 		/* Sync TX BDs */
 		wmb();
 		bnxt_db_write(bp, &txr->tx_db, txr->tx_prod);
@@ -220,6 +229,12 @@ void bnxt_tx_int_xdp(struct bnxt *bp, struct bnxt_napi *bnapi, int budget)
 				page_pool_recycle_direct(rxr->page_pool, tx_buf->page);
 			}
 		} else if (tx_buf->action == BNXT_XSK_TX) {
+			/* A packet with an error may complete on its own:
+			 * wait until the device is past the whole batch
+			 */
+			frags = tx_buf->nr_frags;
+			if (RING_TX(bp, tx_hw_cons - tx_cons) <= frags)
+				break;
 			/* Give the descriptors back in order, at once */
 			if (pool != tx_buf->xsk_pool) {
 				if (xsk_done)
@@ -227,9 +242,10 @@ void bnxt_tx_int_xdp(struct bnxt *bp, struct bnxt_napi *bnapi, int budget)
 				pool = tx_buf->xsk_pool;
 				xsk_done = 0;
 			}
-			xsk_done++;
+			xsk_done += tx_buf->xsk_descs;
 			tx_buf->action = 0;
 			tx_buf->xsk_pool = NULL;
+			tx_cons += frags;
 		} else {
 			if (xsk_done)
 				xsk_tx_completed(pool, xsk_done);
