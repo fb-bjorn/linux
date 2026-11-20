@@ -8055,14 +8055,37 @@ static const struct bpf_func_proto bpf_tcp_check_syncookie_proto = {
 	.arg5_type	= ARG_MEM_SIZE,
 };
 
+#ifdef CONFIG_SYN_COOKIES
+struct bpf_syncookie_th {
+	struct tcphdr th;
+	u8 options[MAX_TCP_OPTION_SPACE];
+};
+
+/*
+ * Userspace may write the packet while the helper reads it, as with AF_XDP
+ * UMEM: check and parse a copy of the TCP header.
+ */
+static struct tcphdr *bpf_syncookie_th(const struct tcphdr *th, u32 th_len,
+				       struct bpf_syncookie_th *copy)
+{
+	if (th_len < sizeof(*th) || th_len > sizeof(*copy))
+		return NULL;
+
+	memcpy(copy, th, th_len);
+	return th_len == copy->th.doff * 4 ? &copy->th : NULL;
+}
+#endif
+
 BPF_CALL_5(bpf_tcp_gen_syncookie, struct sock *, sk, void *, iph, u32, iph_len,
 	   struct tcphdr *, th, u32, th_len)
 {
 #ifdef CONFIG_SYN_COOKIES
+	struct bpf_syncookie_th copy;
 	u32 cookie;
 	u16 mss;
 
-	if (unlikely(!sk || th_len < sizeof(*th) || th_len != th->doff * 4))
+	th = bpf_syncookie_th(th, th_len, &copy);
+	if (unlikely(!sk || !th))
 		return -EINVAL;
 
 	if (sk->sk_state != TCP_LISTEN || sk->sk_protocol != IPPROTO_TCP)
@@ -8440,10 +8463,12 @@ static const struct bpf_func_proto bpf_skb_set_tstamp_proto = {
 BPF_CALL_3(bpf_tcp_raw_gen_syncookie_ipv4, struct iphdr *, iph,
 	   struct tcphdr *, th, u32, th_len)
 {
+	struct bpf_syncookie_th copy;
 	u32 cookie;
 	u16 mss;
 
-	if (unlikely(th_len < sizeof(*th) || th_len != th->doff * 4))
+	th = bpf_syncookie_th(th, th_len, &copy);
+	if (unlikely(!th))
 		return -EINVAL;
 
 	mss = tcp_parse_mss_option(th, 0) ?: TCP_MSS_DEFAULT;
@@ -8469,10 +8494,12 @@ BPF_CALL_3(bpf_tcp_raw_gen_syncookie_ipv6, struct ipv6hdr *, iph,
 #if IS_ENABLED(CONFIG_IPV6)
 	const u16 mss_clamp = IPV6_MIN_MTU - sizeof(struct tcphdr) -
 		sizeof(struct ipv6hdr);
+	struct bpf_syncookie_th copy;
 	u32 cookie;
 	u16 mss;
 
-	if (unlikely(th_len < sizeof(*th) || th_len != th->doff * 4))
+	th = bpf_syncookie_th(th, th_len, &copy);
+	if (unlikely(!th))
 		return -EINVAL;
 
 	mss = tcp_parse_mss_option(th, 0) ?: mss_clamp;
