@@ -2133,6 +2133,10 @@ enum netdev_reg_state {
  * 				receive offload (GRO), for IPv4.
  *	@xdp_zc_max_segs:	Maximum number of segments supported by AF_XDP
  *				zero copy driver
+ *	@xsk_mp_tx:	Buffers per packet that the NAPI of an RX queue
+ *			transmits for an AF_XDP socket that receives in the
+ *			explicit return, see xsk_mp_tx_pool(); 0 if
+ *			it does not
  *
  *	@dev_addr_shadow:	Copy of @dev_addr to catch direct writes.
  *	@linkwatch_dev_tracker:	refcount tracker used by linkwatch.
@@ -2415,6 +2419,7 @@ struct net_device {
  */
 #define GRO_MAX_SIZE		(8 * 65535u)
 	unsigned int		xdp_zc_max_segs;
+	u8			xsk_mp_tx;
 	struct netdev_queue __rcu *ingress_queue;
 #ifdef CONFIG_NETFILTER_INGRESS
 	struct nf_hook_entries __rcu *nf_hooks_ingress;

@@ -70,7 +70,7 @@ struct xsk_buff_pool *xp_create_and_assign_umem(struct xdp_sock *xs,
 	if (!pool)
 		goto out;
 
-	/* Receiving with explicit return and copy TX take none */
+	/* RX and TX with explicit return take none */
 	if (!(umem->flags & XDP_UMEM_EXPLICIT_RETURN)) {
 		pool->heads = kvzalloc_objs(*pool->heads, umem->chunks);
 		if (!pool->heads)
@@ -365,6 +365,10 @@ static void xp_release_deferred(struct work_struct *work)
 	rtnl_lock();
 	xp_clear_dev(pool);
 	rtnl_unlock();
+
+	/* Completions may still come, see xsk_mp_unbind() */
+	if (pool->quarantined)
+		return;
 
 	if (pool->fq) {
 		xskq_destroy(pool->fq);

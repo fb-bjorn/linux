@@ -317,6 +317,12 @@ xskq_cons_read_desc_batch(struct xdp_sock *xs, struct xsk_buff_pool *pool,
 		descs[nb_entries] = ring->desc[idx];
 		cached_cons++;
 		parse_desc(q, pool, &descs[nb_entries], &parsed);
+		/* An empty head only starts a packet */
+		if (unlikely(parsed.valid && nr_frags &&
+			     !descs[nb_entries].len)) {
+			q->invalid_descs++;
+			parsed.valid = false;
+		}
 		if (unlikely(!parsed.valid))
 			drain = true;
 

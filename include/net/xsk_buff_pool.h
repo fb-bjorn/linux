@@ -95,6 +95,8 @@ struct xsk_buff_pool {
 	u8 cached_need_wakeup;
 	/* TX with explicit chunk return, see xp_tx_empty_head() */
 	u8 explicit_return;
+	/* The device kept TX descriptors past unbind: never freed */
+	u8 quarantined;
 	bool uses_need_wakeup;
 	bool unaligned;
 	bool tx_sw_csum;

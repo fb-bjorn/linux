@@ -990,8 +990,20 @@ which drops its references in that NAPI.
 Transmitting
 ------------
 
-Sockets in this mode transmit in copy mode. A buffer that the
-application received may go on the TX ring:
+Sockets in this mode transmit in zero copy if the driver can: the NAPI
+of the queue takes their TX descriptors and the device reads the UMEM
+in place. A socket with XDP_USE_SG transmits in zero copy only if the
+driver takes chains of descriptors, and every socket transmits in copy
+mode otherwise. XDP_OPTIONS tells which. Either way, TX descriptors
+may point anywhere in a chunk, XDP_PKT_CONTD chains them across
+chunks, and each completes on the COMPLETION ring.
+
+With XDP_USE_NEED_WAKEUP and zero copy, the kernel asks for a TX
+wakeup only while no TX descriptor is in flight: completions run the
+NAPI otherwise. In zero copy, drivers sync each TX buffer for the
+device before they send it, as for other zero-copy sockets.
+
+A buffer that the application received may go on the TX ring:
 
 * A TX packet may start with an empty head, so a packet that the
   application received goes on the TX ring unchanged. With
@@ -1009,8 +1021,8 @@ application received may go on the TX ring:
 * A TX completion returns the address of the descriptor, not its
   chunk. A chunk is the application's again only once an RX
   descriptor returned it with XDP_RX_CHUNK_RETURNED and every TX
-  descriptor that points into it is on the COMPLETION ring. Only then
-  may it go on the FILL ring.
+  descriptor that points into it, on any socket, is on the COMPLETION
+  ring. Only then may it go on the FILL ring.
 
 Sample application
 ==================
