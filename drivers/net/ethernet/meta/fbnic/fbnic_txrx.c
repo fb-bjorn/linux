@@ -12,6 +12,7 @@
 #include <net/page_pool/helpers.h>
 #include <net/tcp.h>
 #include <net/xdp.h>
+#include <net/xdp_sock_drv.h>
 
 #include "fbnic.h"
 #include "fbnic_csr.h"
@@ -41,6 +42,8 @@ struct fbnic_xmit_cb {
 #define FBNIC_XMIT_CB(__skb) ((struct fbnic_xmit_cb *)((__skb)->cb))
 
 #define FBNIC_XMIT_NOUNMAP	((void *)1)
+/* Tags an XDP ring entry that holds the pool of an AF_XDP descriptor */
+#define FBNIC_XSK_TX		1UL
 
 u32 __iomem *fbnic_ring_csr_base(const struct fbnic_ring *ring)
 {
@@ -661,7 +664,9 @@ static void fbnic_clean_twq1(struct fbnic_napi_vector *nv, bool pp_allow_direct,
 			     unsigned int hw_head)
 {
 	u64 total_bytes = 0, total_packets = 0;
+	struct xsk_buff_pool *pool = NULL;
 	unsigned int head = ring->head;
+	u32 xsk_descs = 0;
 
 	while (hw_head != head) {
 		struct page *page;
@@ -680,12 +685,25 @@ static void fbnic_clean_twq1(struct fbnic_napi_vector *nv, bool pp_allow_direct,
 				 FBNIC_TWD_TYPE_AL;
 		total_bytes += FIELD_GET(FBNIC_TWD_LEN_MASK, twd);
 
-		page_pool_put_page(pp_page_to_nmdesc(page)->pp, page, -1,
-				   pp_allow_direct);
+		if ((unsigned long)page & FBNIC_XSK_TX) {
+			/* AF_XDP descriptors complete in runs of one pool */
+			if (xsk_descs && pool != (void *)page - FBNIC_XSK_TX) {
+				xsk_tx_completed(pool, xsk_descs);
+				xsk_descs = 0;
+			}
+			pool = (void *)page - FBNIC_XSK_TX;
+			xsk_descs++;
+		} else {
+			page_pool_put_page(pp_page_to_nmdesc(page)->pp, page,
+					   -1, pp_allow_direct);
+		}
 next_desc:
 		head++;
 		head &= ring->size_mask;
 	}
+
+	if (xsk_descs)
+		xsk_tx_completed(pool, xsk_descs);
 
 	if (!total_bytes)
 		return;
@@ -1190,6 +1208,45 @@ static void fbnic_pkt_commit_tail(struct fbnic_napi_vector *nv,
 	writel(pkt_tail, ring->doorbell);
 }
 
+/* TX descriptors of an AF_XDP socket in the device's buffer layout go on
+ * the XDP ring, see xsk_sink_tx_pool()
+ */
+static void fbnic_xsk_tx(struct fbnic_napi_vector *nv,
+			 struct fbnic_q_triad *qt, int budget)
+{
+	struct xsk_buff_pool *pool = xsk_sink_tx_pool(qt->sub0.page_pool);
+	struct fbnic_ring *ring = &nv->qt[0].sub1;
+	unsigned int tail = ring->tail;
+	struct xdp_desc *desc;
+	dma_addr_t dma;
+	u32 i, n;
+	u64 twd;
+
+	if (!pool || !budget)
+		return;
+
+	/* Not the NAPI budget: a chain may be longer */
+	n = xsk_sink_tx_peek(pool, fbnic_desc_unused(ring));
+	for (i = 0; i < n; i++, tail = (tail + 1) & ring->size_mask) {
+		desc = &pool->tx_descs[i];
+		dma = xsk_buff_raw_get_dma(pool, desc->addr);
+		xsk_buff_raw_dma_sync_for_device(pool, dma, desc->len);
+
+		twd = FIELD_PREP(FBNIC_TWD_ADDR_MASK, dma) |
+		      FIELD_PREP(FBNIC_TWD_LEN_MASK, desc->len) |
+		      FBNIC_TWD_TYPE(AL);
+		if (xsk_is_eop_desc(desc))
+			twd |= FBNIC_TWD_TYPE(LAST_AL);
+		ring->desc[tail] = cpu_to_le64(twd);
+		ring->tx_buf[tail] = (void *)pool + FBNIC_XSK_TX;
+	}
+
+	if (n) {
+		ring->tail = tail;
+		fbnic_pkt_commit_tail(nv, tail);
+	}
+}
+
 static struct sk_buff *fbnic_run_xdp(struct fbnic_napi_vector *nv,
 				     struct fbnic_pkt_buff *pkt)
 {
@@ -1435,8 +1492,10 @@ static int fbnic_poll(struct napi_struct *napi, int budget)
 	for (i = 0; i < nv->txt_count; i++)
 		fbnic_clean_tcq(nv, &nv->qt[i], budget);
 
-	for (j = 0; j < nv->rxt_count; j++, i++)
+	for (j = 0; j < nv->rxt_count; j++, i++) {
 		work_done += fbnic_clean_rcq(nv, &nv->qt[i], budget);
+		fbnic_xsk_tx(nv, &nv->qt[i], budget);
+	}
 
 	if (work_done >= budget)
 		return budget;
