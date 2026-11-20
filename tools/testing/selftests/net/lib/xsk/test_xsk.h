@@ -37,6 +37,8 @@ extern bool opt_verbose;
 extern int min_pkt_size;
 /* XDP_UMEM_EXPLICIT_RETURN: the device lays out RX buffers in UMEM chunks */
 extern bool opt_explicit_return;
+/* The TX endpoint transmits from a UMEM with XDP_UMEM_EXPLICIT_RETURN */
+extern bool opt_tx_explicit_return;
 extern u64 drv_rx_descs, drv_rx_shared, drv_rx_empty_heads;
 extern u64 drv_rx_empty_heads_freed;
 extern u32 drv_rx_headroom, opt_headroom;
@@ -123,6 +125,9 @@ struct xsk_umem_info {
 	u32 fill_size;
 	u32 comp_size;
 	bool unaligned_mode;
+	/* Explicit return: chunk whose middle the next short TX packet takes */
+	u64 drv_tx_first;
+	bool drv_tx_pair;
 };
 
 #define XSK_CAP_UNALIGNED        (1U << 0)

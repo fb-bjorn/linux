@@ -56,6 +56,7 @@ static u32 thread_tmout = THREAD_TMOUT;
 bool opt_verbose;
 int min_pkt_size;
 bool opt_explicit_return;
+bool opt_tx_explicit_return;
 /* RX descriptors, and those whose chunk an earlier one of the batch holds */
 u64 drv_rx_descs, drv_rx_shared, drv_rx_empty_heads;
 u64 drv_rx_empty_heads_freed;
@@ -252,6 +253,13 @@ static u64 umem_size(struct xsk_umem_info *umem)
 	return umem->num_frames * umem->frame_size;
 }
 
+/* Only the receiving UMEM has explicit return, or with -X the sending one */
+static bool explicit_return_ifobj(struct ifobject *ifobj)
+{
+	return (opt_explicit_return && ifobj->rx_on) ||
+	       (opt_tx_explicit_return && ifobj->tx_on);
+}
+
 int xsk_configure_umem(struct ifobject *ifobj, struct xsk_umem_info *umem, void *buffer,
 			      u64 size)
 {
@@ -272,8 +280,7 @@ int xsk_configure_umem(struct ifobject *ifobj, struct xsk_umem_info *umem, void 
 
 	if (umem->unaligned_mode)
 		cfg.flags |= XDP_UMEM_UNALIGNED_CHUNK_FLAG;
-	/* Only the receiving UMEM has explicit return */
-	if (opt_explicit_return && ifobj->rx_on)
+	if (explicit_return_ifobj(ifobj))
 		cfg.flags |= XDP_UMEM_EXPLICIT_RETURN;
 
 	ret = xsk_umem__create(&umem->umem, buffer, size,
@@ -301,6 +308,7 @@ static u64 umem_alloc_buffer(struct xsk_umem_info *umem)
 static void umem_reset_alloc(struct xsk_umem_info *umem)
 {
 	umem->next_buffer = 0;
+	umem->drv_tx_pair = false;
 }
 
 static int enable_busy_poll(struct xsk_socket_info *xsk)
@@ -342,7 +350,8 @@ int xsk_configure_socket(struct xsk_socket_info *xsk, struct xsk_umem_info *umem
 	 * XDP_UMEM_EXPLICIT_RETURN
 	 */
 	if (ifobject->mtu > MAX_ETH_PKT_SIZE ||
-	    (opt_explicit_return && ifobj_has_cap(ifobject, XSK_CAP_MBUF)))
+	    (explicit_return_ifobj(ifobject) &&
+	     ifobj_has_cap(ifobject, XSK_CAP_MBUF)))
 		cfg.bind_flags |= XDP_USE_SG;
 	if (umem->comp_size)
 		cfg.tx_size = umem->comp_size;
@@ -403,7 +412,7 @@ static void __test_spec_init(struct test_spec *test, struct ifobject *ifobj_tx,
 		ifobj->xsk->umem->num_frames = DEFAULT_UMEM_BUFFERS;
 		ifobj->xsk->umem->frame_size = XSK_UMEM__DEFAULT_FRAME_SIZE;
 		/* Explicit return takes page-sized chunks */
-		if (opt_explicit_return)
+		if (opt_explicit_return || opt_tx_explicit_return)
 			ifobj->xsk->umem->frame_size = getpagesize();
 	}
 
@@ -440,12 +449,13 @@ void test_init(struct test_spec *test, struct ifobject *ifobj_tx,
 		struct ifobject *ifobj = i ? ifobj_rx : ifobj_tx;
 
 		ifobj->bind_flags = XDP_USE_NEED_WAKEUP;
-		/* Explicit return is neither of the classic modes, and only the
-		 * receiving socket has it
+		/* Explicit return is neither of the classic modes. -D gives it
+		 * to the receiving socket, -X to the sending one.
 		 */
 		if (mode == TEST_MODE_ZC)
 			ifobj->bind_flags |= XDP_ZEROCOPY;
-		else if (!opt_explicit_return || ifobj == ifobj_tx)
+		else if ((!opt_explicit_return || ifobj == ifobj_tx) &&
+			 (!opt_tx_explicit_return || ifobj == ifobj_rx))
 			ifobj->bind_flags |= XDP_COPY;
 	}
 
@@ -814,6 +824,27 @@ static u64 pkt_get_addr(struct pkt *pkt, struct xsk_umem_info *umem)
 	if (!pkt->valid)
 		return pkt->offset;
 	return pkt->offset + umem_alloc_buffer(umem);
+}
+
+/* Explicit return: two short packets share a chunk, the second at its
+ * middle, so that TX descriptors point into chunks as RX ones do
+ */
+static u64 pkt_get_addr_drv(struct pkt *pkt, struct xsk_umem_info *umem,
+			    struct pkt_stream *pkt_stream, u32 nb_frags)
+{
+	if (!opt_tx_explicit_return || !pkt->valid || pkt->offset ||
+	    nb_frags > 1 || pkt_stream->verbatim ||
+	    pkt->len > umem->frame_size / 2) {
+		umem->drv_tx_pair = false;
+		return pkt_get_addr(pkt, umem);
+	}
+
+	umem->drv_tx_pair = !umem->drv_tx_pair;
+	if (umem->drv_tx_pair)
+		umem->drv_tx_first = pkt_get_addr(pkt, umem);
+	else
+		return umem->drv_tx_first + umem->frame_size / 2;
+	return umem->drv_tx_first;
 }
 
 static void pkt_stream_cancel(struct pkt_stream *pkt_stream)
@@ -1641,7 +1672,8 @@ static int __send_pkts(struct ifobject *ifobject, struct xsk_socket_info *xsk,
 		while (nb_frags_left--) {
 			struct xdp_desc *tx_desc = xsk_ring_prod__tx_desc(&xsk->tx, idx + i);
 
-			tx_desc->addr = pkt_get_addr(pkt, umem);
+			tx_desc->addr = pkt_get_addr_drv(pkt, umem, pkt_stream,
+							 nb_frags);
 			if (pkt_stream->verbatim) {
 				tx_desc->len = pkt->len;
 				tx_desc->options = pkt->options;
@@ -2141,8 +2173,8 @@ static int thread_common_ops(struct test_spec *test, struct ifobject *ifobject)
 	if (ret) {
 		munmap(bufs, mmap_sz);
 		/* A kernel without explicit return refuses the UMEM flag */
-		if (ret == -EINVAL && opt_explicit_return &&
-		    ifobject->rx_on && !explicit_return_bound) {
+		if (ret == -EINVAL && explicit_return_ifobj(ifobject) &&
+		    !explicit_return_bound) {
 			ksft_print_msg("No explicit return in the kernel?\n");
 			return TEST_SKIP;
 		}
@@ -2166,7 +2198,7 @@ static int thread_common_ops(struct test_spec *test, struct ifobject *ifobject)
 	/* The queue's page pools may need more chunks than the UMEM has, as
 	 * on mlx5 with its default rings
 	 */
-	if (ret == -ENOSPC && opt_explicit_return && ifobject->rx_on) {
+	if (ret == -ENOSPC && explicit_return_ifobj(ifobject)) {
 		ksft_print_msg("%llu chunks are too few, shrink the RX rings\n",
 			       (unsigned long long)umem_sz / umem->frame_size);
 		return TEST_SKIP;
@@ -2176,13 +2208,13 @@ static int thread_common_ops(struct test_spec *test, struct ifobject *ifobject)
 	 * bind worked, the device can, and a refusal is a failure.
 	 */
 	if ((ret == -EOPNOTSUPP || ret == -EPERM || ret == -ENODATA) &&
-	    opt_explicit_return && ifobject->rx_on && !explicit_return_bound) {
+	    explicit_return_ifobj(ifobject) && !explicit_return_bound) {
 		ksft_print_msg("Bind failed: %s\n", strerror(-ret));
 		return TEST_SKIP;
 	}
 	if (ret)
 		return ret;
-	if (opt_explicit_return && ifobject->rx_on)
+	if (explicit_return_ifobj(ifobject))
 		explicit_return_bound = true;
 
 	if (!ifobject->rx_on)
@@ -2299,6 +2331,9 @@ int worker_testapp_validate_tx(struct test_spec *test)
 	 */
 	if (test->current_step == 1) {
 		err = thread_common_ops(test, ifobject);
+		/* With -X, a bind the device cannot take is a skip */
+		if (err == TEST_SKIP)
+			return err;
 		if (err) {
 			ksft_print_msg("TX endpoint setup failed at step %u: %d\n",
 				       test->current_step, err);
@@ -2391,6 +2426,28 @@ static int xsk_reattach_xdp(struct ifobject *ifobj, struct bpf_program *xdp_prog
 	ifobj->xdp_progs->bss->redirect_xsk = opt_explicit_return &&
 					      ifobj->rx_on;
 
+	/* A TX endpoint with -X receives nothing, and its bind needs only some
+	 * native program. An RX endpoint on the same device may attach its own
+	 * at the same time, so never detach or replace one.
+	 */
+	if (opt_tx_explicit_return && !ifobj->rx_on && mode == TEST_MODE_DRV) {
+		ifobj->mode = mode;
+		if (ifobj->xdp_prog)
+			return 0;
+		err = xsk_attach_xdp_program(xdp_prog, ifobj->ifindex,
+					     XDP_FLAGS_DRV_MODE |
+					     XDP_FLAGS_UPDATE_IF_NOEXIST);
+		if (err == -EBUSY)
+			return 0;
+		if (err) {
+			ksft_print_msg("Error attaching XDP program\n");
+			return err;
+		}
+		ifobj->xdp_prog = xdp_prog;
+		ifobj->xskmap = xskmap;
+		return 0;
+	}
+
 	xsk_detach_xdp_program(ifobj->ifindex, mode_to_xdp_flags(ifobj->mode));
 	err = xsk_attach_xdp_program(xdp_prog, ifobj->ifindex, mode_to_xdp_flags(mode));
 	if (err) {
@@ -2415,11 +2472,13 @@ static int xsk_reattach_xdp(struct ifobject *ifobj, struct bpf_program *xdp_prog
 }
 
 /* An endpoint that only transmits needs XDP only in zero-copy mode, where a
- * driver can require it for TX wakeups.
+ * driver can require it for TX wakeups, and with -X, where it binds the
+ * queue's memory provider.
  */
 static bool xdp_prog_needed(struct test_spec *test, struct ifobject *ifobj)
 {
-	return ifobj->rx_on || test->mode == TEST_MODE_ZC;
+	return ifobj->rx_on || test->mode == TEST_MODE_ZC ||
+	       opt_tx_explicit_return;
 }
 
 static int xsk_attach_xdp_progs(struct test_spec *test, struct ifobject *ifobj_rx,
@@ -2480,8 +2539,8 @@ static bool explicit_return_umem_ok(struct ifobject *ifobj)
 {
 	struct xsk_umem_info *umem = ifobj->xsk->umem;
 
-	/* A TX UMEM of its own has no explicit return */
-	if (!ifobj->rx_on)
+	/* A TX UMEM of its own has no explicit return without -X */
+	if (!ifobj->rx_on && !opt_tx_explicit_return)
 		return true;
 	return umem->frame_size == getpagesize() && !umem->frame_headroom &&
 	       !umem->unaligned_mode;
@@ -2493,10 +2552,10 @@ static int __testapp_validate_traffic(struct test_spec *test, struct ifobject *i
 	u32 mbuf_cap;
 	int err;
 
-	if (opt_explicit_return &&
+	if ((opt_explicit_return || opt_tx_explicit_return) &&
 	    (!explicit_return_umem_ok(ifobj1) ||
 	     (ifobj2 && !explicit_return_umem_ok(ifobj2)))) {
-		ksft_print_msg("-D needs page chunks without headroom\n");
+		ksft_print_msg("-D and -X need page chunks without headroom\n");
 		return TEST_SKIP;
 	}
 
@@ -2606,8 +2665,8 @@ int testapp_bidirectional(struct test_spec *test)
 	/* The sending side binds in copy mode, and on one netdev it would
 	 * also receive on the queue of the other
 	 */
-	if (opt_explicit_return) {
-		ksft_print_msg("-D: no copy mode, one receiver per queue\n");
+	if (opt_explicit_return || opt_tx_explicit_return) {
+		ksft_print_msg("-D and -X: no copy mode, one receiver per queue\n");
 		return TEST_SKIP;
 	}
 
@@ -3087,6 +3146,14 @@ int testapp_too_many_frags(struct test_spec *test)
 	u32 max_frags, i;
 	int ret = TEST_FAILURE;
 
+	/* Explicit-return TX takes chains up to a limit of the driver, which
+	 * userspace cannot read
+	 */
+	if (opt_tx_explicit_return) {
+		ksft_print_msg("Unknown chain limit of explicit-return TX\n");
+		return TEST_SKIP;
+	}
+
 	if (max_frags_override) {
 		max_frags = max_frags_override;
 	} else if (test->mode == TEST_MODE_ZC) {
@@ -3490,7 +3557,8 @@ int testapp_tx_queue_consumer(struct test_spec *test)
 {
 	int nr_packets;
 
-	if (test->mode == TEST_MODE_ZC) {
+	/* TX with explicit return may be zero copy */
+	if (test->mode == TEST_MODE_ZC || opt_tx_explicit_return) {
 		ksft_print_msg("Can not run TX_QUEUE_CONSUMER test for ZC mode\n");
 		return TEST_SKIP;
 	}
