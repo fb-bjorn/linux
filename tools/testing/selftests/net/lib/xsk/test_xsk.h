@@ -115,6 +115,9 @@ struct xsk_umem_info {
 	u32 fill_size;
 	u32 comp_size;
 	bool unaligned_mode;
+	/* Driver layout: chunk whose middle the next short TX packet takes */
+	u64 drv_tx_first;
+	bool drv_tx_pair;
 };
 
 struct set_hw_ring {
