@@ -64,6 +64,11 @@ enum mlx5e_xdp_xmit_mode {
 	 * page. The UMEM Completion Ring producer pointer has to be increased.
 	 */
 	MLX5E_XDP_XMIT_MODE_XSK,
+
+	/* As MLX5E_XDP_XMIT_MODE_XSK, for a packet of more than one UMEM
+	 * descriptor. The number of the others follows.
+	 */
+	MLX5E_XDP_XMIT_MODE_XSK_FRAGS,
 };
 
 /* xmit_mode entry is pushed to the fifo per packet, followed by multiple
