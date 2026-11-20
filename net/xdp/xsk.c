@@ -562,6 +562,7 @@ void __xsk_map_flush(struct list_head *flush_list)
 void xsk_tx_completed(struct xsk_buff_pool *pool, u32 nb_entries)
 {
 	u32 reclaim_descs = READ_ONCE(pool->reclaim_descs);
+	u32 completed;
 
 	if (unlikely(reclaim_descs)) {
 		u32 pending_descs = READ_ONCE(pool->tx_zc_pending_descs);
@@ -569,8 +570,7 @@ void xsk_tx_completed(struct xsk_buff_pool *pool, u32 nb_entries)
 		if (nb_entries < pending_descs) {
 			WRITE_ONCE(pool->tx_zc_pending_descs,
 				   pending_descs - nb_entries);
-			xskq_prod_submit_n(pool->cq, nb_entries);
-			return;
+			goto submit;
 		}
 
 		WRITE_ONCE(pool->tx_zc_pending_descs, 0);
@@ -578,7 +578,11 @@ void xsk_tx_completed(struct xsk_buff_pool *pool, u32 nb_entries)
 		WRITE_ONCE(pool->reclaim_descs, 0);
 	}
 
-	xskq_prod_submit_n(pool->cq, nb_entries);
+submit:
+	completed = pool->tx_zc_completed + nb_entries;
+	__xskq_prod_submit(pool->cq, completed);
+	/* Who sees the count sees the entries */
+	smp_store_release(&pool->tx_zc_completed, completed);
 }
 EXPORT_SYMBOL(xsk_tx_completed);
 
@@ -660,7 +664,7 @@ static void xsk_tx_commit_batch(struct xsk_buff_pool *pool,
 		 * submitted must complete before any reclaim-only descriptors
 		 * appended below.
 		 */
-		cq_pending_descs = cq_cached_prod - xskq_get_prod(pool->cq);
+		cq_pending_descs = cq_cached_prod - pool->tx_zc_completed;
 
 		WRITE_ONCE(pool->tx_zc_pending_descs,
 			   batch->tx_descs + cq_pending_descs);

@@ -86,6 +86,10 @@ struct xsk_buff_pool {
 	u32 tx_descs_nentries;
 	u32 reclaim_descs;
 	u32 tx_zc_pending_descs;
+	/* CQ entries that zero-copy TX completed. The CQ producer follows
+	 * it, as userspace can write the producer.
+	 */
+	u32 tx_zc_completed;
 	u32 xdp_zc_max_segs;
 	u8 tx_metadata_len; /* inherited from umem */
 	u8 cached_need_wakeup;
