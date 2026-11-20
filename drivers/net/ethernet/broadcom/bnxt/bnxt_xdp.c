@@ -140,7 +140,9 @@ void bnxt_xsk_tx(struct bnxt *bp, struct bnxt_napi *bnapi)
 	/* bnxt_xdp_xmit() of any CPU may share the ring */
 	spin_lock(&txr->xdp_tx_lock);
 	n = xsk_mp_tx_peek(pool, bnxt_tx_avail(bp, txr));
-	/* A BD per descriptor, each completes on its own */
+	/* A BD per descriptor. Only the last packet asks for a completion:
+	 * it moves the consumer past the packets before it.
+	 */
 	for (i = 0, bds = 0; i < n; i++) {
 		desc = &pool->tx_descs[i];
 		dma = xsk_buff_raw_get_dma(pool, desc->addr);
@@ -158,6 +160,8 @@ void bnxt_xsk_tx(struct bnxt *bp, struct bnxt_napi *bnapi)
 			/* Hint of the packet; from index 4, 2048 and larger */
 			flags |= TX_BD_CNT(bds) |
 				 bnxt_lhint_arr[min(len >> 9, 4U)];
+			if (i + bds < n)
+				flags |= TX_BD_FLAGS_NO_CMPL;
 			txbd->tx_bd_opaque = SET_TX_OPAQUE(bp, txr, prod, bds);
 		}
 		if (!--bds)
@@ -179,12 +183,13 @@ void bnxt_tx_int_xdp(struct bnxt *bp, struct bnxt_napi *bnapi, int budget)
 {
 	struct bnxt_tx_ring_info *txr = bnapi->tx_ring[0];
 	struct bnxt_rx_ring_info *rxr = bnapi->rx_ring;
+	struct xsk_buff_pool *pool = NULL;
 	u16 tx_hw_cons = txr->tx_hw_cons;
 	bool rx_doorbell_needed = false;
 	struct bnxt_sw_tx_bd *tx_buf;
 	u16 tx_cons = txr->tx_cons;
 	u16 last_tx_cons = tx_cons;
-	bool xsk_done = false;
+	u32 xsk_done = 0;
 	int j, frags;
 
 	if (!budget)
@@ -215,16 +220,26 @@ void bnxt_tx_int_xdp(struct bnxt *bp, struct bnxt_napi *bnapi, int budget)
 				page_pool_recycle_direct(rxr->page_pool, tx_buf->page);
 			}
 		} else if (tx_buf->action == BNXT_XSK_TX) {
-			xsk_tx_completed(tx_buf->xsk_pool, 1);
+			/* Give the descriptors back in order, at once */
+			if (pool != tx_buf->xsk_pool) {
+				if (xsk_done)
+					xsk_tx_completed(pool, xsk_done);
+				pool = tx_buf->xsk_pool;
+				xsk_done = 0;
+			}
+			xsk_done++;
 			tx_buf->action = 0;
 			tx_buf->xsk_pool = NULL;
-			xsk_done = true;
 		} else {
+			if (xsk_done)
+				xsk_tx_completed(pool, xsk_done);
 			bnxt_sched_reset_txr(bp, txr, tx_cons);
 			return;
 		}
 		tx_cons = NEXT_TX(tx_cons);
 	}
+	if (xsk_done)
+		xsk_tx_completed(pool, xsk_done);
 
 	bnapi->events &= ~BNXT_TX_CMP_EVENT;
 	WRITE_ONCE(txr->tx_cons, tx_cons);
@@ -233,7 +248,7 @@ void bnxt_tx_int_xdp(struct bnxt *bp, struct bnxt_napi *bnapi, int budget)
 	 * ring with explicit return, which has no XDP_TX
 	 */
 	if (bnxt_tx_avail(bp, txr) == bp->tx_ring_size ||
-	    (xsk_done && xsk_mp_tx_pool(rxr->page_pool)))
+	    (pool && xsk_mp_tx_pool(rxr->page_pool)))
 		bnapi->events |= BNXT_RX_EVENT;
 	if (rx_doorbell_needed) {
 		tx_buf = &txr->tx_buf_ring[RING_TX(bp, last_tx_cons)];
