@@ -17,6 +17,7 @@
 #include <linux/filter.h>
 #include <net/netdev_lock.h>
 #include <net/page_pool/helpers.h>
+#include <net/xdp_sock_drv.h>
 #include <linux/bnxt/hsi.h>
 #include "bnxt.h"
 #include "bnxt_xdp.h"
@@ -118,6 +119,62 @@ static void __bnxt_xmit_xdp_redirect(struct bnxt *bp,
 	dma_unmap_len_set(tx_buf, len, len);
 }
 
+/* TX descriptors of an AF_XDP socket in the device's buffer layout go on
+ * the XDP ring, see xsk_sink_tx_pool()
+ */
+void bnxt_xsk_tx(struct bnxt *bp, struct bnxt_napi *bnapi)
+{
+	struct bnxt_tx_ring_info *txr = bnapi->tx_ring[0];
+	struct bnxt_sw_tx_bd *tx_buf;
+	struct xsk_buff_pool *pool;
+	u32 i, n, bds, flags, len;
+	struct xdp_desc *desc;
+	struct tx_bd *txbd;
+	dma_addr_t dma;
+	u16 prod;
+
+	pool = xsk_sink_tx_pool(bnapi->rx_ring->page_pool);
+	if (!pool || READ_ONCE(txr->dev_state) == BNXT_DEV_STATE_CLOSING)
+		return;
+
+	/* bnxt_xdp_xmit() of any CPU may share the ring */
+	spin_lock(&txr->xdp_tx_lock);
+	n = xsk_sink_tx_peek(pool, bnxt_tx_avail(bp, txr));
+	/* A BD per descriptor, each completes on its own */
+	for (i = 0, bds = 0; i < n; i++) {
+		desc = &pool->tx_descs[i];
+		dma = xsk_buff_raw_get_dma(pool, desc->addr);
+		xsk_buff_raw_dma_sync_for_device(pool, dma, desc->len);
+		prod = txr->tx_prod;
+		tx_buf = &txr->tx_buf_ring[RING_TX(bp, prod)];
+		tx_buf->action = BNXT_XSK_TX;
+		tx_buf->xsk_pool = pool;
+		txbd = &txr->tx_desc_ring[TX_RING(bp, prod)][TX_IDX(prod)];
+		flags = desc->len << TX_BD_LEN_SHIFT;
+		if (!bds) {
+			for (len = 0; desc[bds].options & XDP_PKT_CONTD; bds++)
+				len += desc[bds].len;
+			len += desc[bds++].len;
+			/* Hint of the packet; from index 4, 2048 and larger */
+			flags |= TX_BD_CNT(bds) |
+				 bnxt_lhint_arr[min(len >> 9, 4U)];
+			txbd->tx_bd_opaque = SET_TX_OPAQUE(bp, txr, prod, bds);
+		}
+		if (!--bds)
+			flags |= TX_BD_FLAGS_PACKET_END;
+		txbd->tx_bd_len_flags_type = cpu_to_le32(flags);
+		txbd->tx_bd_haddr = cpu_to_le64(dma);
+		WRITE_ONCE(txr->tx_prod, NEXT_TX(prod));
+	}
+
+	if (n) {
+		/* Sync TX BDs */
+		wmb();
+		bnxt_db_write(bp, &txr->tx_db, txr->tx_prod);
+	}
+	spin_unlock(&txr->xdp_tx_lock);
+}
+
 void bnxt_tx_int_xdp(struct bnxt *bp, struct bnxt_napi *bnapi, int budget)
 {
 	struct bnxt_tx_ring_info *txr = bnapi->tx_ring[0];
@@ -127,6 +184,7 @@ void bnxt_tx_int_xdp(struct bnxt *bp, struct bnxt_napi *bnapi, int budget)
 	struct bnxt_sw_tx_bd *tx_buf;
 	u16 tx_cons = txr->tx_cons;
 	u16 last_tx_cons = tx_cons;
+	bool xsk_done = false;
 	int j, frags;
 
 	if (!budget)
@@ -156,6 +214,11 @@ void bnxt_tx_int_xdp(struct bnxt *bp, struct bnxt_napi *bnapi, int budget)
 				tx_buf = &txr->tx_buf_ring[RING_TX(bp, tx_cons)];
 				page_pool_recycle_direct(rxr->page_pool, tx_buf->page);
 			}
+		} else if (tx_buf->action == BNXT_XSK_TX) {
+			xsk_tx_completed(tx_buf->xsk_pool, 1);
+			tx_buf->action = 0;
+			tx_buf->xsk_pool = NULL;
+			xsk_done = true;
 		} else {
 			bnxt_sched_reset_txr(bp, txr, tx_cons);
 			return;
@@ -165,6 +228,13 @@ void bnxt_tx_int_xdp(struct bnxt *bp, struct bnxt_napi *bnapi, int budget)
 
 	bnapi->events &= ~BNXT_TX_CMP_EVENT;
 	WRITE_ONCE(txr->tx_cons, tx_cons);
+	/* RX skips its doorbell while the XDP ring is busy, for XDP_TX: ring
+	 * it once the ring is empty, and after AF_XDP descriptors of a sink's
+	 * RX ring, which has no XDP_TX
+	 */
+	if (bnxt_tx_avail(bp, txr) == bp->tx_ring_size ||
+	    (xsk_done && xsk_sink_tx_pool(rxr->page_pool)))
+		bnapi->events |= BNXT_RX_EVENT;
 	if (rx_doorbell_needed) {
 		tx_buf = &txr->tx_buf_ring[RING_TX(bp, last_tx_cons)];
 		bnxt_db_write(bp, &rxr->rx_db, tx_buf->rx_prod);
@@ -340,6 +410,7 @@ int bnxt_xdp_xmit(struct net_device *dev, int num_frames,
 	struct bnxt_tx_ring_info *txr;
 	dma_addr_t mapping;
 	int nxmit = 0;
+	bool lock;
 	int ring;
 	int i;
 
@@ -354,7 +425,14 @@ int bnxt_xdp_xmit(struct net_device *dev, int num_frames,
 	if (READ_ONCE(txr->dev_state) == BNXT_DEV_STATE_CLOSING)
 		return -EINVAL;
 
-	if (static_branch_unlikely(&bnxt_xdp_locking_key))
+	/* The NAPI of the ring may transmit for an AF_XDP socket, only
+	 * while xdp_sink_key is on: it goes on before the queue restarts
+	 * with the socket's provider, whose stop waits for this function,
+	 * and off after the queue restarted without it.
+	 */
+	lock = static_branch_unlikely(&bnxt_xdp_locking_key) ||
+	       static_branch_unlikely(&xdp_sink_key);
+	if (lock)
 		spin_lock(&txr->xdp_tx_lock);
 
 	for (i = 0; i < num_frames; i++) {
@@ -379,7 +457,7 @@ int bnxt_xdp_xmit(struct net_device *dev, int num_frames,
 		bnxt_db_write(bp, &txr->tx_db, txr->tx_prod);
 	}
 
-	if (static_branch_unlikely(&bnxt_xdp_locking_key))
+	if (lock)
 		spin_unlock(&txr->xdp_tx_lock);
 
 	return nxmit;
