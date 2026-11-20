@@ -53,6 +53,7 @@
 #include <linux/cpumask.h>
 #include <net/pkt_cls.h>
 #include <net/page_pool/helpers.h>
+#include <net/xdp_sock_drv.h>
 #include <linux/align.h>
 #include <net/netdev_lock.h>
 #include <net/netdev_queues.h>
@@ -3457,6 +3458,10 @@ static void __bnxt_poll_work_done(struct bnxt *bp, struct bnxt_napi *bnapi,
 		bnxt_db_write(bp, &rxr->rx_agg_db, rxr->rx_agg_prod);
 		bnapi->events &= ~BNXT_AGG_EVENT;
 	}
+	/* The key is on while a socket with explicit return is bound */
+	if (static_branch_unlikely(&xsk_mp_key) &&
+	    (bnapi->flags & BNXT_NAPI_FLAG_XDP) && budget && !bnapi->tx_fault)
+		bnxt_xsk_tx(bp, bnapi);
 }
 
 static int bnxt_poll_work(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
@@ -3747,6 +3752,15 @@ static void bnxt_free_one_tx_ring_skbs(struct bnxt *bp,
 		struct bnxt_sw_tx_bd *head_buf = tx_buf;
 		struct sk_buff *skb;
 		int j, last;
+
+		if (idx < bp->tx_nr_rings_xdp &&
+		    tx_buf->action == BNXT_XSK_TX) {
+			xsk_tx_completed(tx_buf->xsk_pool, 1);
+			tx_buf->action = 0;
+			tx_buf->xsk_pool = NULL;
+			i++;
+			continue;
+		}
 
 		if (idx  < bp->tx_nr_rings_xdp &&
 		    tx_buf->action == XDP_REDIRECT) {
@@ -13804,10 +13818,11 @@ static int __bnxt_open_nic(struct bnxt *bp, bool irq_re_init, bool link_re_init)
 	}
 	set_bit(BNXT_STATE_OPEN, &bp->state);
 	bnxt_enable_int(bp);
-	for (i = 0; i < bp->cp_nr_rings; i++)
-		bnxt_run_mp_napi(bp->bnapi[i]);
 	/* Enable TX queues */
 	bnxt_tx_enable(bp);
+	/* After TX opens, so that the poll also transmits for AF_XDP */
+	for (i = 0; i < bp->cp_nr_rings; i++)
+		bnxt_run_mp_napi(bp->bnapi[i]);
 	mod_timer(&bp->timer, jiffies + bp->current_interval);
 	/* Poll link status and check for SFP+ module status */
 	mutex_lock(&bp->link_lock);
@@ -18114,6 +18129,9 @@ static int bnxt_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (BNXT_SUPPORTS_QUEUE_API(bp))
 		dev->queue_mgmt_ops = &bnxt_queue_mgmt_ops;
 	dev->netmem_tx = NETMEM_TX_DMA;
+	dev->xsk_mp_tx = min(MAX_SKB_FRAGS + 1, TX_MAX_FRAGS);
+	/* A TX BD holds 16 bits of length */
+	dev->xsk_mp_tx_len = U16_MAX;
 
 	rc = register_netdev(dev);
 	if (rc)

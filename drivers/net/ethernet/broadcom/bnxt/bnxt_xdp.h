@@ -12,6 +12,9 @@
 
 DECLARE_STATIC_KEY_FALSE(bnxt_xdp_locking_key);
 
+/* &bnxt_sw_tx_bd.action of an AF_XDP descriptor */
+#define BNXT_XSK_TX	(XDP_REDIRECT + 1)
+
 struct bnxt_xdp_buff {
 	struct xdp_buff xdp;
 	struct rx_cmp *rxcmp;
@@ -24,6 +27,7 @@ struct bnxt_sw_tx_bd *bnxt_xmit_bd(struct bnxt *bp,
 				   dma_addr_t mapping, u32 len,
 				   struct xdp_buff *xdp);
 void bnxt_tx_int_xdp(struct bnxt *bp, struct bnxt_napi *bnapi, int budget);
+void bnxt_xsk_tx(struct bnxt *bp, struct bnxt_napi *bnapi);
 bool bnxt_rx_xdp(struct bnxt *bp, struct bnxt_rx_ring_info *rxr, u16 cons,
 		 struct xdp_buff *xdp, void *data, u8 **data_ptr,
 		 unsigned int *len, u8 *event);
