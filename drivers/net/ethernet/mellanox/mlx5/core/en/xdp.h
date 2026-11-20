@@ -64,6 +64,11 @@ enum mlx5e_xdp_xmit_mode {
 	 * page. The UMEM Completion Ring producer pointer has to be increased.
 	 */
 	MLX5E_XDP_XMIT_MODE_XSK,
+
+	/* As MLX5E_XDP_XMIT_MODE_XSK, for a packet of more than one UMEM
+	 * descriptor. The number of the others follows.
+	 */
+	MLX5E_XDP_XMIT_MODE_XSK_FRAGS,
 };
 
 /* xmit_mode entry is pushed to the fifo per packet, followed by multiple
@@ -78,6 +83,9 @@ enum mlx5e_xdp_xmit_mode {
  *
  * MLX5E_XDP_XMIT_MODE_XSK:
  *    frame.xsk_meta.
+ *
+ * MLX5E_XDP_XMIT_MODE_XSK_FRAGS:
+ *    frame.xsk_meta, page.num.
  */
 #define MLX5E_XDP_FIFO_ENTRIES2DS_MAX_RATIO 4
 
