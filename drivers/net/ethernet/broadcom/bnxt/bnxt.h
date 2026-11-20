@@ -764,6 +764,11 @@ struct nqe_cn {
 #endif
 
 #define BNXT_RX_PAGE_SIZE (1 << BNXT_RX_PAGE_SHIFT)
+
+/* A page-mode head takes at most a page: a larger rx_page_size is for the
+ * aggregation ring, and heads take fragments of its pages
+ */
+#define bnxt_rx_head_size(rxr)	min_t(u32, (rxr)->rx_page_size, PAGE_SIZE)
 #define BNXT_MAX_RX_PAGE_SIZE BIT(15)
 
 #define BNXT_MAX_MTU		9500
