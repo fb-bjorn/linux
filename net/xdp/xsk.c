@@ -1595,17 +1595,22 @@ static __poll_t xsk_poll(struct file *file, struct socket *sock,
 		      READ_ONCE(pool->cached_tx_need_wakeup);
 
 	if (need_wakeup) {
-		if (xs->zc) {
+		if (xsk_explicit_return(xs)) {
+			/* The NAPI of the queue does RX and zero-copy TX. A
+			 * socket without an RX ring refills nothing.
+			 */
+			u8 flags = xs->rx ? need_wakeup & XDP_WAKEUP_RX : 0;
+
+			if (xs->tx && xs->zc)
+				flags |= need_wakeup & XDP_WAKEUP_TX;
+			if (flags)
+				xsk_wakeup(xs, flags);
+		} else if (xs->zc) {
 			xsk_wakeup(xs, need_wakeup);
-		} else {
-			/* A socket without an RX ring refills nothing */
-			if (xsk_explicit_return(xs) && xs->rx &&
-			    need_wakeup & XDP_WAKEUP_RX)
-				xsk_wakeup(xs, XDP_WAKEUP_RX);
-			if (xs->tx)
-				/* Poll needs to drive Tx also in copy mode */
-				xsk_generic_xmit(sk);
 		}
+		if (xs->tx && !xs->zc)
+			/* Poll needs to drive Tx also in copy mode */
+			xsk_generic_xmit(sk);
 	}
 
 	if (xs->rx && !xskq_prod_is_empty(xs->rx))
@@ -1779,6 +1784,12 @@ static bool xsk_validate_queues(struct xdp_sock *xs)
 	return xs->fq_tmp && xs->cq_tmp;
 }
 
+/* Descriptors of a packet that the device may take at once */
+static u32 xsk_max_segs(const struct net_device *dev)
+{
+	return max_t(u32, dev->xdp_zc_max_segs, dev->xsk_mp_tx);
+}
+
 static int xsk_bind(struct socket *sock, struct sockaddr_unsized *addr, int addr_len)
 {
 	struct sockaddr_xdp *sxdp = (struct sockaddr_xdp *)addr;
@@ -1868,7 +1879,7 @@ static int xsk_bind(struct socket *sock, struct sockaddr_unsized *addr, int addr
 			 */
 			xs->pool = xp_create_and_assign_umem(xs,
 							     umem_xs->umem,
-							     dev->xdp_zc_max_segs);
+							     xsk_max_segs(dev));
 			if (!xs->pool) {
 				err = -ENOMEM;
 				sockfd_put(sock);
@@ -1912,7 +1923,7 @@ static int xsk_bind(struct socket *sock, struct sockaddr_unsized *addr, int addr
 			 */
 			if (xs->tx && !xs->pool->tx_descs) {
 				err = xp_alloc_tx_descs(xs->pool, xs,
-							dev->xdp_zc_max_segs);
+							xsk_max_segs(dev));
 				if (err) {
 					xp_put_pool(xs->pool);
 					xs->pool = NULL;
@@ -1931,7 +1942,7 @@ static int xsk_bind(struct socket *sock, struct sockaddr_unsized *addr, int addr
 	} else {
 		/* This xsk has its own umem. */
 		xs->pool = xp_create_and_assign_umem(xs, xs->umem,
-						     dev->xdp_zc_max_segs);
+						     xsk_max_segs(dev));
 
 		if (!xs->pool) {
 			err = -ENOMEM;
@@ -1951,7 +1962,8 @@ static int xsk_bind(struct socket *sock, struct sockaddr_unsized *addr, int addr
 	xs->cq_tmp = NULL;
 
 	xs->dev = dev;
-	xs->zc = xs->umem->zc;
+	xs->zc = xs->umem->zc ||
+		 (xs->tx && xs->pool->mp && xsk_mp_tx_zc(xs->pool->mp));
 	xs->sg = !!(xs->umem->flags & XDP_UMEM_SG_FLAG);
 	xs->queue_id = qid;
 	xp_add_xsk(xs->pool, xs);

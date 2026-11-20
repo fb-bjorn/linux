@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* AF_XDP RX with explicit return, see xsk_mp.c */
+/* AF_XDP RX and TX with explicit return, see xsk_mp.c */
 
 #ifndef XSK_MP_H_
 #define XSK_MP_H_
@@ -17,5 +17,6 @@ void xsk_mp_flush(struct xsk_mp *mp, struct xdp_sock *xs);
 void xsk_mp_add_sock(struct xsk_mp *mp, struct xdp_sock *xs);
 void xsk_mp_del_sock(struct xsk_mp *mp, struct xdp_sock *xs);
 bool xsk_mp_rx_taken(struct xsk_mp *mp);
+bool xsk_mp_tx_zc(struct xsk_mp *mp);
 
 #endif /* XSK_MP_H_ */

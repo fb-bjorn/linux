@@ -827,8 +827,9 @@ Setting up
   of the queue, and its program cannot be detached.
 
 * XDP_COPY and XDP_ZEROCOPY fail with EOPNOTSUPP, as this mode is
-  neither, and XDP_OPTIONS reports no XDP_OPTIONS_ZEROCOPY. The bind
-  also fails with EOPNOTSUPP on a device without native XDP_REDIRECT
+  neither. XDP_OPTIONS reports XDP_OPTIONS_ZEROCOPY when the socket
+  transmits in zero copy, see Transmitting. The bind also fails with
+  EOPNOTSUPP on a device without native XDP_REDIRECT
   or queue management, with XDP_USE_SG on a device without
   multi-buffer RX, on a queue without an RX queue or one that the
   device leases from another device, and on a queue without a DMA
@@ -890,7 +891,8 @@ The kernel gives a chunk back with XDP_RX_CHUNK_RETURNED in the options
 of an RX descriptor:
 
 * On a descriptor of a packet, the kernel is done with the chunk of
-  that descriptor, and the application owns the whole chunk again.
+  that descriptor, and the application owns the whole chunk again, but
+  for TX descriptors in it that did not complete.
 
 * A descriptor with length zero and without XDP_PKT_CONTD, at the
   address of a chunk, only gives that chunk back. It comes after the
@@ -963,21 +965,39 @@ may post.
 Transmitting
 ------------
 
-Sockets in this mode transmit in copy mode only. A buffer that the
-application received may go on the TX ring, within these limits:
+Sockets in this mode transmit in zero copy if the driver can: the NAPI
+of the queue takes their TX descriptors and the device reads the UMEM
+in place. A socket with XDP_USE_SG transmits in zero copy only if the
+driver takes chains of descriptors, a UMEM with TX metadata only if
+the driver handles the metadata, and a UMEM with XDP_UMEM_TX_SW_CSUM
+never. Every socket transmits in copy mode otherwise. XDP_OPTIONS
+tells which. Either way, TX descriptors
+may point anywhere in a chunk, XDP_PKT_CONTD chains them across
+chunks, and each completes on the COMPLETION ring.
+
+With XDP_USE_NEED_WAKEUP and zero copy, the kernel asks for a TX
+wakeup only while no TX descriptor is in flight: completions run the
+NAPI otherwise. In zero copy, drivers sync each TX buffer for the
+device before they send it, as for other zero-copy sockets.
+
+A buffer that the application received may go on the TX ring, within
+these limits:
 
 * TX takes no descriptor of length zero. A forwarder skips the empty
-  head of a received packet.
+  head of a received packet, so the metadata in front of the head stays
+  behind.
 
 * With XDP_UMEM_TX_METADATA_LEN, every TX descriptor needs that much
-  room in front of it, in its chunk, so forwarded buffers cannot carry
-  TX metadata. A received buffer may start anywhere in a chunk, and
-  the room in front of it may hold another packet.
+  room in front of it, in its chunk, so a buffer that RX delivered at
+  the start of its chunk cannot go on the TX ring, and forwarded
+  buffers cannot carry TX metadata. A received buffer may start
+  anywhere in a chunk, and the room in front of it may hold another
+  packet.
 
 * A TX completion returns the address of the descriptor, not its
   chunk. A chunk may go on the FILL ring only once an RX descriptor
-  returned it and every TX descriptor that points into it is on the
-  COMPLETION ring.
+  returned it and every TX descriptor that points into it, on any
+  socket, is on the COMPLETION ring.
 
 Sample application
 ==================

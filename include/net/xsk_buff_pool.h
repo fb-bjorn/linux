@@ -95,6 +95,8 @@ struct xsk_buff_pool {
 	u8 tx_metadata_len; /* inherited from umem */
 	u8 cached_rx_need_wakeup;
 	u8 cached_tx_need_wakeup;
+	/* The device kept TX descriptors past unbind: never freed */
+	u8 quarantined;
 	bool uses_need_wakeup;
 	bool unaligned;
 	bool tx_sw_csum;

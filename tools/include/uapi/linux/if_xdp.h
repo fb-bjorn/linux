@@ -53,7 +53,11 @@
  * without a descriptor, once the UMEM stops backing the queue. Needs
  * aligned chunks of a power of two pages and no headroom. A chunk
  * larger than a page backs one device page of its size, and must be
- * physically contiguous and aligned to its size, as in a huge page.
+ * physically contiguous and aligned to its size, as in a huge page. TX
+ * descriptors may point anywhere in a chunk, each completes on the
+ * completion ring, and a buffer that RX delivered may go on TX. A chunk
+ * goes back on FILL once RX returned it, or never had it, and no TX
+ * descriptor in it, on any socket, waits for completion.
  */
 #define XDP_UMEM_EXPLICIT_RETURN	(1 << 4)
 
@@ -196,8 +200,9 @@ struct xdp_desc {
 
 /* Flag on an RX descriptor of an XDP_UMEM_EXPLICIT_RETURN UMEM: the
  * kernel is done with the UMEM chunk of the descriptor, and puts nothing
- * more in it. The chunk is userspace's again. A descriptor may also carry
- * only this flag, with len 0.
+ * more in it. The chunk is userspace's again, but for TX descriptors in
+ * it that did not complete. A descriptor may also carry only this flag,
+ * with len 0.
  */
 #define XDP_RX_CHUNK_RETURNED (1 << 2)
 
