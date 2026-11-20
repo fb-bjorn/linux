@@ -779,6 +779,11 @@ struct nqe_cn {
 #endif
 
 #define BNXT_RX_PAGE_SIZE (1 << BNXT_RX_PAGE_SHIFT)
+
+/* A page-mode head takes at most a page: a larger rx_page_size is for the
+ * aggregation ring, and heads take fragments of its pages
+ */
+#define bnxt_rx_head_size(rxr)	min_t(u32, (rxr)->rx_page_size, PAGE_SIZE)
 #define BNXT_MAX_RX_PAGE_SIZE BIT(15)
 
 #define BNXT_MAX_MTU		9500
@@ -1144,6 +1149,11 @@ struct bnxt_rx_ring_info {
 	u16			rx_agg_bmap_size;
 	u32			rx_page_size;
 	bool                    need_head_pool;
+	/* Fixed for the life of the page pool, so that RX does not work
+	 * them out per packet
+	 */
+	u32			rx_head_size;
+	u8			rx_carve_heads;
 
 	dma_addr_t		rx_desc_mapping[MAX_RX_PAGES];
 	dma_addr_t		rx_agg_desc_mapping[MAX_RX_AGG_PAGES];
@@ -1156,6 +1166,16 @@ struct bnxt_rx_ring_info {
 	struct xdp_rxq_info	xdp_rxq;
 	struct page_pool	*page_pool;
 	struct page_pool	*head_pool;
+
+	/* Page-mode heads that share a larger page come from it in order,
+	 * see bnxt_alloc_rx_head()
+	 */
+	netmem_ref		head_netmem;
+	u8			*head_va;
+	dma_addr_t		head_dma;
+	u32			head_off;
+	/* Heads of the current page that no buffer took yet */
+	u32			head_left;
 };
 
 struct bnxt_rx_sw_stats {
