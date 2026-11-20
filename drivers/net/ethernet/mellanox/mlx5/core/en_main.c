@@ -2714,11 +2714,16 @@ static int mlx5e_open_queues(struct mlx5e_channel *c,
 	if (err)
 		goto err_close_sqs;
 
+	/* AF_XDP memory providers of the RQ transmit on its XDP SQ */
 	if (c->xdp) {
-		err = mlx5e_open_xdpsq(c, params, &cparam->xdp_sq, NULL,
+		err = mlx5e_open_xdpsq(c, params, &cparam->xdp_sq,
+				       xsk_mp_tx_pool(c->rq.page_pool),
 				       &c->rq_xdpsq, false);
 		if (err)
 			goto err_close_rq;
+		/* Regular WQEs, see mlx5e_xsk_mp_tx() */
+		if (c->rq_xdpsq.xsk_pool)
+			mlx5e_set_xmit_fp(&c->rq_xdpsq, false);
 	}
 
 	return 0;
@@ -6172,6 +6177,7 @@ static void mlx5e_build_nic_netdev(struct net_device *netdev)
 	netdev->priv_flags       |= IFF_UNICAST_FLT;
 
 	netdev->netmem_tx = NETMEM_TX_DMA;
+	netdev->xsk_mp_tx = MAX_SKB_FRAGS + 1;
 
 	netif_set_tso_max_size(netdev, GSO_MAX_SIZE);
 	mlx5e_set_xdp_feature(priv);

@@ -138,3 +138,90 @@ bool mlx5e_xsk_tx(struct mlx5e_xdpsq *sq, unsigned int budget)
 
 	return !(budget && work_done);
 }
+
+/* TX with explicit return on the RQ, see xsk_mp_tx_pool(): whole packets,
+ * with a data segment per descriptor. An empty head takes none, and gives
+ * the packet its metadata.
+ */
+bool mlx5e_xsk_mp_tx(struct mlx5e_xdpsq *sq, struct xsk_buff_pool *pool,
+		     int budget)
+{
+	struct mlx5e_xmit_data_frags txd = {};
+	dma_addr_t dma[MAX_SKB_FRAGS];
+	struct skb_shared_info sinfo;
+	union mlx5e_xdp_info xdpi;
+	u32 i, n, room;
+
+	if (!pool || !budget)
+		return false;
+
+	/* A packet of k descriptors takes a regular WQE of at most k WQEBBs,
+	 * with up to k - 1 WQEBBs of padding before it, or a NOP if it fails
+	 */
+	room = mlx5_wq_cyc_get_size(&sq->wq) - (u16)(sq->pc - sq->cc);
+	room = room > sq->stop_room ? (room - sq->stop_room) / 2 : 0;
+	n = xsk_mp_tx_peek(pool, room);
+
+	txd.sinfo = &sinfo;
+	txd.dma_arr = dma;
+	for (i = 0; i < n; i++) {
+		struct xdp_desc *desc = &pool->tx_descs[i];
+		struct xsk_tx_metadata *meta;
+		u8 nr = 0, head;
+
+		meta = xsk_buff_get_metadata(pool, desc->addr, desc->options);
+		head = !desc->len;
+		if (head) {
+			desc = &pool->tx_descs[++i];
+			/* Without metadata the head changes nothing */
+			if (!meta)
+				meta = xsk_buff_get_metadata(pool, desc->addr,
+							     desc->options);
+		}
+		txd.xd.dma_addr = xsk_buff_raw_get_dma(pool, desc->addr);
+		txd.xd.data = xsk_buff_raw_get_data(pool, desc->addr);
+		txd.xd.len = desc->len;
+		xsk_buff_raw_dma_sync_for_device(pool, txd.xd.dma_addr,
+						 desc->len);
+		sinfo.xdp_frags_size = 0;
+		while (desc->options & XDP_PKT_CONTD) {
+			desc = &pool->tx_descs[++i];
+			dma[nr] = xsk_buff_raw_get_dma(pool, desc->addr);
+			xsk_buff_raw_dma_sync_for_device(pool, dma[nr],
+							 desc->len);
+			skb_frag_size_set(&sinfo.frags[nr++], desc->len);
+			sinfo.xdp_frags_size += desc->len;
+		}
+		sinfo.nr_frags = nr;
+		txd.xd.has_frags = !!nr;
+		/* The completion counts the head as a fragment */
+		xdpi.mode = nr + head ? MLX5E_XDP_XMIT_MODE_XSK_FRAGS :
+					MLX5E_XDP_XMIT_MODE_XSK;
+
+		if (unlikely(!INDIRECT_CALL_2(sq->xmit_xdp_frame,
+					      mlx5e_xmit_xdp_frame_mpwqe,
+					      mlx5e_xmit_xdp_frame, sq, &txd.xd,
+					      0, &meta))) {
+			mlx5e_xsk_tx_post_err(sq, &xdpi);
+		} else {
+			mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo, xdpi);
+			if (xp_tx_metadata_enabled(pool)) {
+				struct xsk_tx_metadata_compl compl;
+
+				xsk_tx_metadata_to_compl(meta, &compl);
+				mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
+						     (union mlx5e_xdp_info)
+						     { .xsk_meta = compl });
+			}
+		}
+		if (nr + head)
+			mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
+					     (union mlx5e_xdp_info)
+					     { .page.num = nr + head });
+	}
+
+	if (n)
+		mlx5e_xmit_xdp_doorbell(sq);
+
+	return n && n == room;
+}

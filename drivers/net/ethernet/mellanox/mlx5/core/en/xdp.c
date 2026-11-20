@@ -731,8 +731,10 @@ static void mlx5e_free_xdpsq_desc(struct mlx5e_xdpsq *sq,
 
 			break;
 		}
-		case MLX5E_XDP_XMIT_MODE_XSK: {
+		case MLX5E_XDP_XMIT_MODE_XSK:
+		case MLX5E_XDP_XMIT_MODE_XSK_FRAGS: {
 			/* AF_XDP send */
+			bool frags = xdpi.mode == MLX5E_XDP_XMIT_MODE_XSK_FRAGS;
 			struct xsk_tx_metadata_compl *compl = NULL;
 			struct mlx5e_xsk_tx_complete priv = {
 				.cqe = cqe,
@@ -747,6 +749,10 @@ static void mlx5e_free_xdpsq_desc(struct mlx5e_xdpsq *sq,
 			}
 
 			(*xsk_frames)++;
+			if (frags) {
+				xdpi = mlx5e_xdpi_fifo_pop(xdpi_fifo);
+				*xsk_frames += xdpi.page.num;
+			}
 			break;
 		}
 		default:

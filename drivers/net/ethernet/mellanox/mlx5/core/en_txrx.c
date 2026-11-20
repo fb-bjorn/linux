@@ -179,6 +179,12 @@ int mlx5e_napi_poll(struct napi_struct *napi, int budget)
 
 	busy |= work_done == budget;
 
+	/* AF_XDP memory provider of the RQ, until it unbinds */
+	if (unlikely(c->rq_xdpsq.xsk_pool))
+		busy |= mlx5e_xsk_mp_tx(&c->rq_xdpsq,
+					xsk_mp_tx_pool(rq->page_pool),
+					budget);
+
 	mlx5e_poll_ico_cq(&c->icosq.cq);
 	if (aicosq) {
 		if (mlx5e_poll_ico_cq(&aicosq->cq))
@@ -241,6 +247,8 @@ int mlx5e_napi_poll(struct napi_struct *napi, int budget)
 
 	mlx5e_cq_arm(&rq->cq);
 	mlx5e_cq_arm(&c->icosq.cq);
+	if (unlikely(c->rq_xdpsq.xsk_pool))
+		mlx5e_cq_arm(&c->rq_xdpsq.cq);
 	if (aicosq) {
 		mlx5e_cq_arm(&aicosq->cq);
 		if (xsk_open) {
