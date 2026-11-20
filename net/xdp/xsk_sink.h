@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* AF_XDP RX in the device's buffer layout, see xsk_sink.c */
+/* AF_XDP RX and TX in the device's buffer layout, see xsk_sink.c */
 
 #ifndef XSK_SINK_H_
 #define XSK_SINK_H_
@@ -16,5 +16,6 @@ int xsk_sink_wakeup(struct xsk_sink *sink);
 void xsk_sink_flush(struct xsk_sink *sink);
 void xsk_sink_add_sock(struct xsk_sink *sink, struct xdp_sock *xs);
 struct xdp_sock *xsk_sink_sock(struct xsk_sink *sink);
+bool xsk_sink_tx_zc(struct xsk_sink *sink);
 
 #endif /* XSK_SINK_H_ */

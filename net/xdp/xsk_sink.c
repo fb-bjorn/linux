@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* AF_XDP RX in the device's buffer layout
+/* AF_XDP RX and TX in the device's buffer layout
  *
  * Userspace lends page-sized UMEM chunks through the FILL ring. Each chunk
  * becomes a net_iov of a page pool memory provider, and the device splits it
@@ -27,8 +27,15 @@
  * shared info of a packet lives in the sink, see %XDP_FLAGS_SINFO_EXT, and
  * the core turns every verdict that would build an skb or a frame in the
  * buffers into a drop, after a copy to the stack for XDP_PASS.
+ *
+ * Drivers that set &net_device.xsk_sink_tx transmit in zero copy from the
+ * NAPI of the queue: they take TX descriptors of the pool, which may point
+ * anywhere in a chunk, onto a TX ring of that NAPI, at the DMA addresses
+ * of the provider's mapping, see xsk_sink_tx_pool(). Each descriptor
+ * completes on the completion ring, as in copy mode.
  */
 
+#include <linux/delay.h>
 #include <linux/nospec.h>
 #include <net/netdev_queues.h>
 #include <net/netdev_rx_queue.h>
@@ -45,6 +52,8 @@
 #define XSK_SINK_PREFETCH	4
 /* Chunks a refill tops up to with released ones */
 #define XSK_SINK_RESERVE	32
+/* Milliseconds unbind waits for TX descriptors the device still has */
+#define XSK_SINK_TX_WAIT	1000
 
 /* &net_iov.mp_state: whether userspace has the chunk or lent it */
 enum {
@@ -59,14 +68,18 @@ struct xsk_sink {
 	struct xsk_buff_pool *pool;
 	/* NULL once no queue uses the provider */
 	struct netdev_rx_queue *rxq;
-	/* Protects fq, which stays set while the UMEM is mapped, and keeps
-	 * refills the only taker of released chunks. Besides the queue NAPI,
-	 * drivers refill from process context, as bnxt fills the rings of a
-	 * new queue while the old one still runs.
+	/* Protects fq and keeps refills the only taker of released chunks.
+	 * fq stays set until xsk_sink_stop(), which unmaps the UMEM only if
+	 * it finds fq set: a stuck TX clears fq first to keep the mapping,
+	 * see xsk_sink_unbind(). Besides the queue NAPI, drivers refill from
+	 * process context, as bnxt fills the rings of a new queue while the
+	 * old one still runs.
 	 */
 	spinlock_t lock;
 	struct xsk_queue *fq;
 	refcount_t refs;
+	/* The queue NAPI takes TX descriptors, see xsk_sink_tx_pool() */
+	bool tx;
 	/* Chunk of the last buffers the socket took in this NAPI poll, and
 	 * their number. Their references are dropped together, see
 	 * xsk_sink_drop_pend(). The last of them has the last RX descriptor
@@ -293,7 +306,7 @@ static __always_inline void xsk_sink_take_buf(struct xsk_sink *sink,
 static netmem_ref xsk_sink_alloc_netmems(struct page_pool *pp, gfp_t gfp)
 {
 	struct xsk_sink *sink = pp->mp_priv;
-	/* The NAPI owns the need_wakeup flags */
+	/* The NAPI owns the need_wakeup flags, see xsk_sink_tx_peek() */
 	bool napi = in_softirq() && !in_hardirq();
 	struct xsk_queue *fq;
 	struct xdp_sock *xs;
@@ -570,6 +583,14 @@ int xsk_sink_bind(struct xsk_buff_pool *pool, struct net_device *dev,
 		return PTR_ERR(sink);
 	}
 
+	/* Zero-copy TX if the driver takes every packet the socket may send;
+	 * longer chains complete as invalid descriptors
+	 */
+	sink->tx = dev->xsk_sink_tx &&
+		   (!(flags & XDP_USE_SG) || dev->xsk_sink_tx > 1);
+	pool->xdp_zc_max_segs = flags & XDP_USE_SG && sink->tx ?
+				dev->xsk_sink_tx : 1;
+
 	/* Until the first refill of the NAPI: the queue may need FILL to
 	 * start. Set before the NAPI runs, which owns the flags after that.
 	 */
@@ -631,6 +652,39 @@ struct xdp_sock *xsk_sink_sock(struct xsk_sink *sink)
 }
 
 /* Context: RTNL and the instance lock of the device */
+bool xsk_sink_tx_zc(struct xsk_sink *sink)
+{
+	return sink->tx;
+}
+
+/* No TX descriptor that a driver took is in flight */
+static bool xsk_sink_tx_idle(struct xsk_buff_pool *pool)
+{
+	/* Pairs with xsk_tx_completed() */
+	return smp_load_acquire(&pool->tx_zc_completed) ==
+	       READ_ONCE(pool->cq->cached_prod);
+}
+
+/* Every TX descriptor that a driver took completes through
+ * xsk_tx_completed(), also when the driver frees its ring. Keep the UMEM
+ * mapped until then; the queue NAPI reaps completions of a ring that
+ * survived the restart.
+ */
+static bool xsk_sink_tx_drain(struct xsk_sink *sink)
+{
+	int i;
+
+	for (i = 0; i < XSK_SINK_TX_WAIT; i++) {
+		if (xsk_sink_tx_idle(sink->pool))
+			return true;
+		xsk_sink_wakeup(sink);
+		fsleep(USEC_PER_MSEC);
+	}
+
+	return false;
+}
+
+/* Context: RTNL and the instance lock of the device */
 void xsk_sink_unbind(struct xsk_buff_pool *pool)
 {
 	struct xsk_sink *sink = pool->sink;
@@ -638,13 +692,32 @@ void xsk_sink_unbind(struct xsk_buff_pool *pool)
 		.mp_ops = &xsk_sink_ops,
 		.mp_priv = sink,
 	};
+	bool tx = sink->tx;
 
+	/* No NAPI takes TX descriptors after the grace period */
+	WRITE_ONCE(sink->tx, false);
 	/* Unregister may have uninstalled the provider already. A queue that
 	 * cannot restart without it may still use the UMEM: stop the device.
 	 */
 	if (READ_ONCE(sink->rxq) &&
 	    netif_mp_close_rxq(pool->netdev, pool->queue_id, &p))
 		netif_close(pool->netdev);
+	if (tx) {
+		synchronize_net();
+		if (!xsk_sink_tx_drain(sink)) {
+			/* The device may still read the UMEM: leak the pool,
+			 * which holds the UMEM and the CQ, and the mapping,
+			 * which xsk_sink_stop() undoes only with fq set
+			 */
+			netdev_warn(pool->netdev,
+				    "AF_XDP TX stuck on queue %u, leaking UMEM\n",
+				    pool->queue_id);
+			pool->quarantined = true;
+			spin_lock_bh(&sink->lock);
+			sink->fq = NULL;
+			spin_unlock_bh(&sink->lock);
+		}
+	}
 	xsk_sink_detach(pool);
 }
 
@@ -663,6 +736,55 @@ int xsk_sink_wakeup(struct xsk_sink *sink)
 	local_bh_enable();
 	return 0;
 }
+
+/**
+ * xsk_sink_tx_pool - pool to transmit from in the NAPI of a queue
+ * @pp: RX page pool of the queue
+ *
+ * The NAPI of a queue whose page pool is backed by an AF_XDP sink takes
+ * TX descriptors of the pool with xsk_sink_tx_peek(), puts them on a TX
+ * ring of that NAPI at xsk_buff_raw_get_dma(), and gives each back with
+ * xsk_tx_completed() once the device is done with it, or when it frees the
+ * ring. Completions run before TX descriptors are taken in a poll.
+ *
+ * Context: the NAPI of the queue, or queue setup
+ * Return: the pool, or NULL if @pp is not backed by a sink that transmits
+ * in zero copy.
+ */
+struct xsk_buff_pool *xsk_sink_tx_pool(const struct page_pool *pp)
+{
+	struct xsk_sink *sink = pp->mp_priv;
+
+	if (pp->mp_ops != &xsk_sink_ops || !READ_ONCE(sink->tx))
+		return NULL;
+	return sink->pool;
+}
+EXPORT_SYMBOL_GPL(xsk_sink_tx_pool);
+
+/**
+ * xsk_sink_tx_peek - take TX descriptors for the NAPI of a sink's queue
+ * @pool: pool from xsk_sink_tx_pool()
+ * @max: free slots in the TX ring
+ *
+ * As xsk_tx_peek_release_desc_batch(). Userspace kicks TX only while no
+ * TX descriptor is in flight: completions run the NAPI otherwise.
+ *
+ * Context: the NAPI of the queue
+ * Return: number of descriptors in &xsk_buff_pool.tx_descs
+ */
+u32 xsk_sink_tx_peek(struct xsk_buff_pool *pool, u32 max)
+{
+	bool wakeup = pool->uses_need_wakeup;
+	u32 n;
+
+	if (wakeup && xsk_sink_tx_idle(pool))
+		xsk_set_tx_need_wakeup(pool);
+	n = xsk_tx_peek_release_desc_batch(pool, max);
+	if (wakeup && n)
+		xsk_clear_tx_need_wakeup(pool);
+	return n;
+}
+EXPORT_SYMBOL_GPL(xsk_sink_tx_peek);
 
 /* The net_iov of @netmem if it is one of ours; tells by its address */
 static __always_inline struct net_iov *xsk_sink_niov(struct xsk_sink *sink,

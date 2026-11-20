@@ -16,6 +16,8 @@
 				 NETDEV_XDP_ACT_REDIRECT |	\
 				 NETDEV_XDP_ACT_XSK_ZEROCOPY)
 
+struct page_pool;
+
 struct xsk_cb_desc {
 	void *src;
 	u8 off;
@@ -35,6 +37,8 @@ void xsk_set_tx_need_wakeup(struct xsk_buff_pool *pool);
 void xsk_clear_rx_need_wakeup(struct xsk_buff_pool *pool);
 void xsk_clear_tx_need_wakeup(struct xsk_buff_pool *pool);
 bool xsk_uses_need_wakeup(struct xsk_buff_pool *pool);
+struct xsk_buff_pool *xsk_sink_tx_pool(const struct page_pool *pp);
+u32 xsk_sink_tx_peek(struct xsk_buff_pool *pool, u32 max);
 
 static inline u32 xsk_pool_get_headroom(struct xsk_buff_pool *pool)
 {
@@ -395,6 +399,17 @@ static inline void xsk_clear_rx_need_wakeup(struct xsk_buff_pool *pool)
 
 static inline void xsk_clear_tx_need_wakeup(struct xsk_buff_pool *pool)
 {
+}
+
+static inline struct xsk_buff_pool *
+xsk_sink_tx_pool(const struct page_pool *pp)
+{
+	return NULL;
+}
+
+static inline u32 xsk_sink_tx_peek(struct xsk_buff_pool *pool, u32 max)
+{
+	return 0;
 }
 
 static inline bool xsk_uses_need_wakeup(struct xsk_buff_pool *pool)

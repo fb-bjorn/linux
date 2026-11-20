@@ -49,7 +49,10 @@
  * several of them, a packet may span chunks, and the device picks the
  * offsets. A FILL entry lends a chunk to the kernel, and an RX descriptor
  * with XDP_RX_CHUNK_FREE gives it back. Needs aligned page-sized chunks and
- * no headroom.
+ * no headroom. TX descriptors may point anywhere in a chunk, each completes
+ * on the completion ring, and a buffer that RX delivered may go on TX. A
+ * chunk goes on FILL once RX gave it back, or never had it, and no TX
+ * descriptor in it, on any socket, waits for completion.
  */
 #define XDP_UMEM_DRV_LAYOUT		(1 << 4)
 
@@ -190,10 +193,11 @@ struct xdp_desc {
 /* TX packet carries valid metadata. */
 #define XDP_TX_METADATA (1 << 1)
 
-/* Flag on an RX descriptor of an XDP_UMEM_DRV_LAYOUT UMEM: the kernel is done
- * with the UMEM chunk of the descriptor, and puts nothing more in it. The
- * chunk is userspace's again. An empty descriptor at the chunk carries only
- * this flag, when the device let go of the chunk after its last buffer.
+/* Flag on an RX descriptor of an XDP_UMEM_DRV_LAYOUT UMEM: RX is done with
+ * the UMEM chunk of the descriptor, and puts nothing more in it. The chunk
+ * is userspace's again, but for TX descriptors in it that did not complete.
+ * An empty descriptor at the chunk carries only this flag, when the device
+ * let go of the chunk after its last buffer.
  */
 #define XDP_RX_CHUNK_FREE (1 << 2)
 
