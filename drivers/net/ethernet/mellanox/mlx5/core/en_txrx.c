@@ -211,6 +211,10 @@ int mlx5e_napi_poll(struct napi_struct *napi, int budget)
 				mlx5e_post_rx_mpwqes,
 				mlx5e_post_rx_wqes,
 				rq);
+	/* After reposting frees the old pages, so that a provider that takes
+	 * pages back sees those that this poll freed
+	 */
+	mlx5e_xdp_rx_flush(rq);
 
 	if (busy) {
 		if (likely(mlx5e_channel_no_affinity_change(c))) {
