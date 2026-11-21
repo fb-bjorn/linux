@@ -1012,6 +1012,13 @@ static int mlx5e_alloc_rq(struct mlx5e_params *params,
 
 		pp_params.order     = pool_order;
 		pp_params.flags     = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV;
+		/* Trap and PTP RQs use queue 0 too, without a program. A
+		 * cyclic RQ posts whole bulks only, and would spin in NAPI
+		 * on a short FILL ring.
+		 */
+		if (params->xdp_prog &&
+		    rq->wq_type == MLX5_WQ_TYPE_LINKED_LIST_STRIDING_RQ)
+			pp_params.flags |= PP_FLAG_ALLOW_XDP_ONLY_NETMEM;
 		pp_params.pool_size = pool_size;
 		pp_params.nid       = node;
 		pp_params.dev       = rq->pdev;
@@ -3609,6 +3616,46 @@ int mlx5e_safe_switch_params(struct mlx5e_priv *priv,
 	bool old_first;
 	int err;
 
+	/* An XDP-only memory provider takes a striding RQ, and the socket
+	 * that installed it would lose its queue without a word, also when
+	 * the device opens later
+	 */
+	if (priv->channels.params.rq_wq_type ==
+	    MLX5_WQ_TYPE_LINKED_LIST_STRIDING_RQ &&
+	    params->rq_wq_type != MLX5_WQ_TYPE_LINKED_LIST_STRIDING_RQ &&
+	    mlx5e_has_xdp_only_mp(priv, priv->netdev->real_num_rx_queues)) {
+		netdev_warn(priv->netdev,
+			    "Cannot leave the striding RQ while a queue has an XDP-only memory provider\n");
+		return -EBUSY;
+	}
+
+	/* mlx5e_queue_mem_alloc() clones no channel while PTP is on, so the
+	 * provider of any queue could not go: its unbind restarts the queue
+	 */
+	if (((params->ptp_rx && !priv->channels.params.ptp_rx) ||
+	     (MLX5E_GET_PFLAG(params, MLX5E_PFLAG_TX_PORT_TS) &&
+	      !MLX5E_GET_PFLAG(&priv->channels.params,
+			       MLX5E_PFLAG_TX_PORT_TS))) &&
+	    mlx5e_has_xdp_only_mp(priv, priv->netdev->real_num_rx_queues)) {
+		netdev_warn(priv->netdev,
+			    "Cannot turn on PTP while a queue has an XDP-only memory provider\n");
+		return -EBUSY;
+	}
+
+	/* Closed channels open no RQ that would let the provider check a
+	 * larger page pool, so the device would fail to open later
+	 */
+	if (!test_bit(MLX5E_STATE_OPENED, &priv->state) &&
+	    params->rq_wq_type == MLX5_WQ_TYPE_LINKED_LIST_STRIDING_RQ &&
+	    mlx5e_mpwqe_get_log_rq_size(priv->mdev, params, NULL) >
+	    mlx5e_mpwqe_get_log_rq_size(priv->mdev, &priv->channels.params,
+					NULL) &&
+	    mlx5e_has_xdp_only_mp(priv, priv->netdev->real_num_rx_queues)) {
+		netdev_warn(priv->netdev,
+			    "Cannot grow the RQs while the device is down and a queue has an XDP-only memory provider\n");
+		return -EBUSY;
+	}
+
 	reset &= test_bit(MLX5E_STATE_OPENED, &priv->state);
 	if (!reset)
 		return mlx5e_switch_priv_params(priv, params, preactivate, context);
@@ -4166,11 +4213,21 @@ static int mlx5e_setup_tc(struct net_device *dev, enum tc_setup_type type,
 		err = mlx5e_setup_tc_mqprio(priv, type_data);
 		mutex_unlock(&priv->state_lock);
 		return err;
-	case TC_SETUP_QDISC_HTB:
+	case TC_SETUP_QDISC_HTB: {
+		struct tc_htb_qopt_offload *htb_qopt = type_data;
+
+		/* As for PTP, see mlx5e_safe_switch_params() */
+		if (htb_qopt->command == TC_HTB_CREATE &&
+		    mlx5e_has_xdp_only_mp(priv, dev->real_num_rx_queues)) {
+			NL_SET_ERR_MSG_MOD(htb_qopt->extack,
+					   "Cannot offload HTB while a queue has an XDP-only memory provider");
+			return -EBUSY;
+		}
 		mutex_lock(&priv->state_lock);
 		err = mlx5e_htb_setup_tc(priv, type_data);
 		mutex_unlock(&priv->state_lock);
 		return err;
+	}
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -5872,10 +5929,9 @@ static int mlx5e_queue_mem_alloc(struct net_device *dev,
 
 	if (MLX5E_GET_PFLAG(&chs->params, MLX5E_PFLAG_TX_PORT_TS) ||
 	    chs->params.ptp_rx   ||
-	    chs->params.xdp_prog ||
 	    priv->htb) {
 		netdev_err(priv->netdev,
-			   "Cloning channels with Port/rx PTP, XDP or HTB is not supported\n");
+			   "Cloning channels with Port/rx PTP or HTB is not supported\n");
 		err = -EOPNOTSUPP;
 		goto unlock;
 	}
