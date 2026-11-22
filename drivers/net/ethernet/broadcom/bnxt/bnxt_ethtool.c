@@ -876,6 +876,21 @@ static int bnxt_set_ringparam(struct net_device *dev,
 		return -EINVAL;
 	}
 
+	if (bnxt_xsk_mp_grows(bp, ering->rx_pending, dev->mtu)) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "Cannot grow the RX ring while an AF_XDP memory provider is installed");
+		return -EBUSY;
+	}
+
+	/* Without RX buffers the provider takes no page pool, and the open
+	 * after the change would fail
+	 */
+	if (!ering->rx_pending && dev_has_xsk_mp(dev)) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "An AF_XDP memory provider needs RX buffers");
+		return -EBUSY;
+	}
+
 	if (netif_running(dev))
 		bnxt_close_nic(bp, false, false);
 

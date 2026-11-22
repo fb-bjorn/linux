@@ -4056,7 +4056,8 @@ static int bnxt_alloc_rx_page_pool(struct bnxt *bp,
 	pp.dma_dir = bp->rx_dir;
 	pp.max_len = PAGE_SIZE << pp.order;
 	pp.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV |
-		   PP_FLAG_ALLOW_UNREADABLE_NETMEM;
+		   PP_FLAG_ALLOW_UNREADABLE_NETMEM |
+		   PP_FLAG_ALLOW_XSK_NETMEM;
 	pp.queue_idx = rxr->bnapi->index;
 
 	pool = page_pool_create(&pp);
@@ -4064,7 +4065,9 @@ static int bnxt_alloc_rx_page_pool(struct bnxt *bp,
 		return PTR_ERR(pool);
 	rxr->page_pool = pool;
 
-	rxr->need_head_pool = page_pool_is_unreadable(pool);
+	/* Page mode takes its heads from the provider too */
+	rxr->need_head_pool = page_pool_is_unreadable(pool) &&
+			      !BNXT_RX_PAGE_MODE(bp);
 	rxr->need_head_pool |= !!pp.order;
 	if (bnxt_separate_head_pool(rxr)) {
 		pp.order = 0;
@@ -12385,6 +12388,22 @@ static void bnxt_enable_napi(struct bnxt *bp)
 	}
 }
 
+/* A queue that an unreadable provider backs may start without buffers,
+ * and an AF_XDP memory provider leaves its wakeup flags to the NAPI, see
+ * PP_FLAG_ALLOW_XSK_NETMEM: run the NAPI once after a start
+ */
+static void bnxt_run_mp_napi(struct bnxt_napi *bnapi)
+{
+	struct bnxt_rx_ring_info *rxr = bnapi->rx_ring;
+
+	if (!rxr || !page_pool_is_unreadable(rxr->page_pool))
+		return;
+
+	local_bh_disable();
+	napi_schedule(&bnapi->napi);
+	local_bh_enable();
+}
+
 void bnxt_tx_disable(struct bnxt *bp)
 {
 	int i;
@@ -13497,7 +13516,7 @@ static void bnxt_adj_tx_rings(struct bnxt *bp)
 
 static int __bnxt_open_nic(struct bnxt *bp, bool irq_re_init, bool link_re_init)
 {
-	int rc = 0;
+	int i, rc = 0;
 
 	netif_carrier_off(bp->dev);
 	if (irq_re_init) {
@@ -13566,6 +13585,8 @@ static int __bnxt_open_nic(struct bnxt *bp, bool irq_re_init, bool link_re_init)
 	}
 	set_bit(BNXT_STATE_OPEN, &bp->state);
 	bnxt_enable_int(bp);
+	for (i = 0; i < bp->cp_nr_rings; i++)
+		bnxt_run_mp_napi(bp->bnapi[i]);
 	/* Enable TX queues */
 	bnxt_tx_enable(bp);
 	mod_timer(&bp->timer, jiffies + bp->current_interval);
@@ -16039,11 +16060,30 @@ static int bnxt_change_mac_addr(struct net_device *dev, void *p)
 	return rc;
 }
 
+/* An AF_XDP memory provider refuses page pools larger than its chunks can
+ * fill, and a queue creates its page pools only after bnxt_close_nic():
+ * a failed open would leave the device closed. A larger RX ring or MTU
+ * may grow the page pools, so refuse both while such a provider is
+ * installed, whether the device is up or down.
+ */
+bool bnxt_xsk_mp_grows(struct bnxt *bp, u32 rx_ring_size, int mtu)
+{
+	if (rx_ring_size <= bp->rx_ring_size && mtu <= bp->dev->mtu)
+		return false;
+
+	return dev_has_xsk_mp(bp->dev);
+}
+
 static int bnxt_change_mtu(struct net_device *dev, int new_mtu)
 {
 	struct bnxt *bp = netdev_priv(dev);
 
 	netdev_assert_locked(dev);
+
+	if (bnxt_xsk_mp_grows(bp, bp->rx_ring_size, new_mtu)) {
+		netdev_warn(dev, "Cannot raise the MTU while an AF_XDP memory provider is installed\n");
+		return -EBUSY;
+	}
 
 	if (netif_running(dev))
 		bnxt_close_nic(bp, true, false);
@@ -16794,6 +16834,9 @@ static void bnxt_copy_rx_ring(struct bnxt *bp,
 		dst_rmem->dma_arr[i] = src_rmem->dma_arr[i];
 	}
 
+	/* Page-mode heads take pages of this size too */
+	dst->rx_page_size = src->rx_page_size;
+
 	if (!(bp->flags & BNXT_FLAG_AGG_RINGS))
 		return;
 
@@ -16801,8 +16844,6 @@ static void bnxt_copy_rx_ring(struct bnxt *bp,
 	dst_rmem = &dst_ring->ring_mem;
 	src_ring = &src->rx_agg_ring_struct;
 	src_rmem = &src_ring->ring_mem;
-
-	dst->rx_page_size = src->rx_page_size;
 
 	WARN_ON(dst_rmem->nr_pages != src_rmem->nr_pages);
 	WARN_ON(dst_rmem->page_size != src_rmem->page_size);
@@ -17058,6 +17099,7 @@ static int bnxt_queue_start(struct net_device *dev,
 		goto err_hwrm;
 
 	bnapi->rxq_start_failed = 0;
+	bnxt_run_mp_napi(bnapi);
 	return 0;
 
 err_hwrm:
