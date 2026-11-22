@@ -6,6 +6,7 @@
 #include <linux/netdevice.h>
 #include <linux/pci.h>
 #include <net/ipv6.h>
+#include <net/netdev_queues.h>
 
 #include "fbnic.h"
 #include "fbnic_netdev.h"
@@ -341,6 +342,16 @@ static void fbnic_set_rings(struct fbnic_net *fbn,
 	fbn->hds_thresh = kernel_ring->hds_thresh;
 }
 
+static bool fbnic_has_xdp_only_mp(struct net_device *netdev)
+{
+	unsigned int i;
+
+	for (i = 0; i < netdev->real_num_rx_queues; i++)
+		if (netif_rxq_has_xdp_only_mp(netdev, i))
+			return true;
+	return false;
+}
+
 static int
 fbnic_set_ringparam(struct net_device *netdev, struct ethtool_ringparam *ring,
 		    struct kernel_ethtool_ringparam *kernel_ring,
@@ -386,6 +397,17 @@ fbnic_set_ringparam(struct net_device *netdev, struct ethtool_ringparam *ring,
 	}
 
 	if (!netif_running(netdev)) {
+		/* No page pool lets the provider check larger rings before
+		 * the device opens, which would then fail
+		 */
+		if (fbnic_bdq_pages(ring->rx_mini_pending,
+				    ring->rx_jumbo_pending) >
+		    fbnic_bdq_pages(fbn->hpq_size, fbn->ppq_size) &&
+		    fbnic_has_xdp_only_mp(netdev)) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "Cannot grow the BDQs while the device is down and a queue has an XDP-only memory provider");
+			return -EBUSY;
+		}
 		fbnic_set_rings(fbn, ring, kernel_ring);
 		return 0;
 	}
