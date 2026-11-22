@@ -4778,9 +4778,13 @@ int xdp_do_redirect(struct net_device *dev, struct xdp_buff *xdp,
 	/* A sink buffer goes to an AF_XDP socket of its queue */
 	if (static_branch_unlikely(&xdp_sink_key) && xdp_buff_is_sink(xdp)) {
 		void *fwd = ri->tgt_value;
+		u32 map_id = ri->map_id;
 
 		ri->map_id = 0;
 		ri->map_type = BPF_MAP_TYPE_UNSPEC;
+		/* Not to a device, as after bpf_redirect() */
+		if (map_type == BPF_MAP_TYPE_UNSPEC && map_id == INT_MAX)
+			return -EOPNOTSUPP;
 		return xsk_sink_redirect(xdp, map_type, fwd);
 	}
 
@@ -12896,6 +12900,28 @@ __bpf_kfunc int bpf_xdp_pull_data(struct xdp_md *x, u32 len)
 }
 
 /**
+ * bpf_xdp_redirect_xsk() - Redirect to the AF_XDP socket of the queue
+ * @x: &xdp_md associated with the XDP buffer
+ * @flags: the lower two bits are the verdict for other buffers, as for
+ *	   bpf_redirect_map()
+ *
+ * A queue whose AF_XDP socket receives in the device's buffer layout has
+ * exactly that one socket, and its buffers may go nowhere else. Send the
+ * buffer there, without an XSKMAP.
+ *
+ * Return: XDP_REDIRECT, or the verdict in @flags if the queue has no such
+ * socket.
+ */
+__bpf_kfunc int bpf_xdp_redirect_xsk(struct xdp_md *x, u64 flags)
+{
+	struct xdp_buff *xdp = (struct xdp_buff *)x;
+
+	if (!xdp_buff_is_sink(xdp))
+		return flags & XDP_TX;
+	return xsk_sink_kfunc_redirect(xdp, flags);
+}
+
+/**
  * bpf_icmp_send - Send an ICMP control message
  * @skb_ctx: Packet that triggered the control message
  * @type: ICMP type (only ICMP_DEST_UNREACH/ICMPV6_DEST_UNREACH supported)
@@ -13004,6 +13030,7 @@ BTF_KFUNCS_END(bpf_kfunc_check_set_skb_meta)
 BTF_KFUNCS_START(bpf_kfunc_check_set_xdp)
 BTF_ID_FLAGS(func, bpf_dynptr_from_xdp)
 BTF_ID_FLAGS(func, bpf_xdp_pull_data)
+BTF_ID_FLAGS(func, bpf_xdp_redirect_xsk)
 BTF_KFUNCS_END(bpf_kfunc_check_set_xdp)
 
 BTF_KFUNCS_START(bpf_kfunc_check_set_sock_addr)

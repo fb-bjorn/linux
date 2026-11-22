@@ -826,7 +826,18 @@ Buffers of the bound queue may only go to its receiving socket. Every
 verdict but XDP_REDIRECT drops the packet, XDP_PASS included, and
 redirects to anything but the receiving socket fail.
 
-Redirect through an XSKMAP entry that holds the receiving socket.
+Redirect with the bpf_xdp_redirect_xsk() kfunc, which needs no map,
+or through an XSKMAP entry that holds the receiving socket. The
+second argument of the kfunc is the verdict for packets on queues
+without a receiving socket in this mode:
+
+.. code-block:: c
+
+   SEC("xdp.frags")
+   int rx(struct xdp_md *ctx)
+   {
+           return bpf_xdp_redirect_xsk(ctx, XDP_PASS);
+   }
 
 Receiving
 ---------

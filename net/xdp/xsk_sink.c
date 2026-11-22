@@ -568,6 +568,26 @@ void xsk_sink_add_sock(struct xsk_sink *sink, struct xdp_sock *xs)
 	}
 }
 
+/* bpf_xdp_redirect_xsk() on a sink buffer: the verdict in @flags while no
+ * socket receives from the sink, as before xsk_sink_add_sock() or with
+ * TX-only sockets
+ */
+int xsk_sink_kfunc_redirect(struct xdp_buff *xdp, u64 flags)
+{
+	struct net_iov_area *area = xdp->rxq->sink_area;
+	struct bpf_redirect_info *ri;
+
+	if (unlikely(!area ||
+		     !READ_ONCE(container_of(area, struct xsk_sink, area)->xs)))
+		return flags & XDP_TX;
+
+	/* No target: drop what an earlier helper call of the program set */
+	ri = bpf_net_ctx_get_ri();
+	ri->map_id = 0;
+	ri->map_type = BPF_MAP_TYPE_UNSPEC;
+	return XDP_REDIRECT;
+}
+
 /* The receiving socket, if any.
  * Context: RTNL and the instance lock of the device
  */
@@ -731,11 +751,12 @@ void xsk_sink_flush(struct xsk_sink *sink)
 /**
  * xsk_sink_redirect - deliver a sink buffer to a socket of its queue
  * @xdp: sink buffer, see xdp_buff_is_sink()
- * @map_type: map of the redirect
+ * @map_type: map of the redirect, BPF_MAP_TYPE_UNSPEC for none
  * @fwd: target of the redirect
  *
- * The target must be the receiving socket of the queue in an XSKMAP. Other
- * maps cannot take sink buffers.
+ * The buffer goes to the receiving socket of the queue: without a map, as
+ * after bpf_xdp_redirect_xsk(), or if an XSKMAP points to it. Other maps
+ * cannot take sink buffers.
  *
  * Context: the queue NAPI, from xdp_do_redirect().
  * Return: 0 if the socket took the buffer.
@@ -755,12 +776,12 @@ int xsk_sink_redirect(struct xdp_buff *xdp, enum bpf_map_type map_type,
 		return -EINVAL;
 	sink = container_of(area, struct xsk_sink, area);
 
-	if (map_type != BPF_MAP_TYPE_XSKMAP)
+	if (map_type != BPF_MAP_TYPE_UNSPEC && map_type != BPF_MAP_TYPE_XSKMAP)
 		return -EOPNOTSUPP;
 
 	/* Pairs with xsk_sink_add_sock() */
 	xs = smp_load_acquire(&sink->xs);
-	if (unlikely(!xs || xs != fwd))
+	if (unlikely(!xs || (map_type == BPF_MAP_TYPE_XSKMAP && xs != fwd)))
 		return -EINVAL;
 
 	err = xsk_sink_rcv(sink, xs, xdp);
