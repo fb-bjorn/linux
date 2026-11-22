@@ -16451,6 +16451,7 @@ static const struct net_device_ops bnxt_netdev_ops = {
 
 static const struct xdp_metadata_ops bnxt_xdp_metadata_ops = {
 	.xmo_rx_hash		= bnxt_xdp_rx_hash,
+	.xmo_rx_vlan_tag	= bnxt_xdp_rx_vlan_tag,
 };
 
 static void bnxt_get_queue_stats_rx(struct net_device *dev, int i,
