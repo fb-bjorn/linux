@@ -76,8 +76,9 @@ this map and at this point XDP validates that the XSK in that map was
 indeed bound to that device and ring number. If not, the packet is
 dropped. If the map is empty at that index, the packet is also
 dropped. This also means that it is currently mandatory to have an XDP
-program loaded (and one XSK in the XSKMAP) to be able to get any
-traffic to user space through the XSK.
+program loaded (and one XSK in the XSKMAP, but for a socket that
+receives with explicit return, see bpf_xdp_redirect_xsk()) to be able
+to get any traffic to user space through the XSK.
 
 AF_XDP can operate in two different modes: XDP_SKB and XDP_DRV. If the
 driver does not have support for XDP, or XDP_SKB is explicitly chosen
@@ -859,7 +860,20 @@ the packet. Every other verdict or redirect drops the packet. A queue
 without a receiving socket drops every packet that its program
 redirects.
 
-Redirect through an XSKMAP entry that holds the receiving socket.
+Redirect with the bpf_xdp_redirect_xsk() kfunc, or through an XSKMAP
+entry that holds the receiving socket. The kfunc is preferred, as it
+needs no map and takes fewer instructions per packet. Its second
+argument is the verdict for packets on queues without a receiving
+socket in this mode, and other bits in it give XDP_ABORTED. The kfunc
+wins over a redirect helper that the program calls before or after it:
+
+.. code-block:: c
+
+   SEC("xdp.frags")
+   int rx(struct xdp_md *ctx)
+   {
+           return bpf_xdp_redirect_xsk(ctx, XDP_PASS);
+   }
 
 Receiving
 ---------

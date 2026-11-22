@@ -27,6 +27,21 @@ int adjust_value = 0;
 int count = 0;
 /* UDP destination port of the test flow, other traffic goes to the stack */
 __u16 test_port;
+/* The socket of the queue receives with explicit return */
+__u32 redirect_xsk;
+
+/* The remote endpoint may run a kernel without it */
+extern int bpf_xdp_redirect_xsk(struct xdp_md *xdp, __u64 flags) __weak __ksym;
+
+/* A queue with explicit return has one receiving socket, which the kfunc
+ * finds without the map
+ */
+static __always_inline int xsk_redirect(struct xdp_md *xdp, __u32 idx)
+{
+	if (redirect_xsk && bpf_ksym_exists(bpf_xdp_redirect_xsk))
+		return bpf_xdp_redirect_xsk(xdp, XDP_DROP);
+	return bpf_redirect_map(&xsk, idx, XDP_DROP);
+}
 
 /* Return the UDP header of a test packet, and in hdr_len the size of the
  * headers in front of its payload, or NULL for any other packet.
@@ -117,7 +132,7 @@ SEC("xdp.frags") int xsk_def_prog(struct xdp_md *xdp)
 {
 	if (!is_test_packet(xdp))
 		return XDP_PASS;
-	return bpf_redirect_map(&xsk, 0, XDP_DROP);
+	return xsk_redirect(xdp, 0);
 }
 
 SEC("xdp.frags") int xsk_xdp_drop(struct xdp_md *xdp)
@@ -130,6 +145,7 @@ SEC("xdp.frags") int xsk_xdp_drop(struct xdp_md *xdp)
 	if (drop_idx++ % 2)
 		return XDP_DROP;
 
+	/* The XSKMAP also with explicit return, so that it stays tested */
 	return bpf_redirect_map(&xsk, 0, XDP_DROP);
 }
 
@@ -156,7 +172,7 @@ SEC("xdp.frags") int xsk_xdp_populate_metadata(struct xdp_md *xdp)
 	meta = data_meta;
 	meta->count = count++;
 
-	return bpf_redirect_map(&xsk, 0, XDP_DROP);
+	return xsk_redirect(xdp, 0);
 }
 
 SEC("xdp") int xsk_xdp_shared_umem(struct xdp_md *xdp)
@@ -197,7 +213,7 @@ SEC("xdp.frags") int xsk_xdp_adjust_tail(struct xdp_md *xdp)
 			 * is unsupported
 			 */
 			adjust_value = -EOPNOTSUPP;
-			return bpf_redirect_map(&xsk, 0, XDP_DROP);
+			return xsk_redirect(xdp, 0);
 		}
 
 		return XDP_DROP;
@@ -224,7 +240,7 @@ SEC("xdp.frags") int xsk_xdp_adjust_tail(struct xdp_md *xdp)
 				    sizeof(seq_num));
 	}
 
-	return bpf_redirect_map(&xsk, 0, XDP_DROP);
+	return xsk_redirect(xdp, 0);
 }
 
 char _license[] SEC("license") = "GPL";

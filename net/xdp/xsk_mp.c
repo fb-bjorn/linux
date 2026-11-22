@@ -734,6 +734,27 @@ void xsk_mp_add_sock(struct xsk_mp *mp, struct xdp_sock *xs)
 	}
 }
 
+/* bpf_xdp_redirect_xsk() on an AF_XDP provider buffer: the verdict in
+ * @flags while no socket receives from the provider, as before
+ * xsk_mp_add_sock(), with TX-only sockets, or after the receiving socket
+ * went
+ */
+int xsk_mp_kfunc_redirect(struct xdp_buff *xdp, u64 flags)
+{
+	struct xsk_mp_area *xa = xdp->rxq->xsk_area;
+
+	if (unlikely(!xa ||
+		     !READ_ONCE(container_of(xa, struct xsk_mp, xa)->xs)))
+		return flags & XDP_TX;
+
+	/* The buffer says where it goes, so that the redirect needs no
+	 * redirect info, and it wins over what a helper call of the program
+	 * set there, before or after
+	 */
+	xdp->flags |= XDP_FLAGS_REDIRECT_XSK;
+	return XDP_REDIRECT;
+}
+
 /* Whether a socket received on the queue.
  * Context: RTNL and the instance lock of the device
  */
@@ -980,17 +1001,17 @@ void xsk_mp_flush(struct xsk_mp *mp, struct xdp_sock *xs)
 /**
  * xsk_mp_redirect - deliver an AF_XDP provider buffer to a socket of its queue
  * @xdp: AF_XDP provider buffer, see xdp_buff_is_xsk_umem()
- * @map_type: map of the redirect
- * @fwd: target of the redirect
  *
- * The target must be the receiving socket of the queue in an XSKMAP.
- * Other maps cannot take AF_XDP provider buffers.
+ * The buffer goes to the receiving socket of the queue: after
+ * bpf_xdp_redirect_xsk(), without looking at the redirect info, or if an
+ * XSKMAP entry points to the socket. Other maps and devices cannot take
+ * AF_XDP provider buffers. The redirect of a buffer that the kfunc did
+ * not mark consumes the redirect info.
  *
  * Context: the queue NAPI, from xdp_do_redirect().
  * Return: 0 if the socket took the buffer.
  */
-int xsk_mp_redirect(struct xdp_buff *xdp, enum bpf_map_type map_type,
-		    void *fwd)
+int xsk_mp_redirect(struct xdp_buff *xdp)
 {
 	struct xsk_mp_area *xa = xdp->rxq->xsk_area;
 	struct xdp_sock *xs;
@@ -1004,13 +1025,23 @@ int xsk_mp_redirect(struct xdp_buff *xdp, enum bpf_map_type map_type,
 		return -EINVAL;
 	mp = container_of(xa, struct xsk_mp, xa);
 
-	if (map_type != BPF_MAP_TYPE_XSKMAP)
-		return -EOPNOTSUPP;
-
 	/* Pairs with xsk_mp_add_sock() */
 	xs = smp_load_acquire(&mp->xs);
-	if (unlikely(!xs || xs != fwd))
+	if (!(xdp->flags & XDP_FLAGS_REDIRECT_XSK)) {
+		struct bpf_redirect_info *ri = bpf_net_ctx_get_ri();
+		enum bpf_map_type map_type = ri->map_type;
+		void *fwd = ri->tgt_value;
+
+		ri->map_id = 0;
+		ri->map_type = BPF_MAP_TYPE_UNSPEC;
+		if (map_type != BPF_MAP_TYPE_XSKMAP)
+			return -EOPNOTSUPP;
+		/* An XSKMAP entry is never NULL */
+		if (unlikely(xs != fwd))
+			return -EINVAL;
+	} else if (unlikely(!xs)) {
 		return -EINVAL;
+	}
 
 	err = xsk_mp_rcv(mp, xs, xdp);
 	if (err)

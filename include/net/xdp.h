@@ -107,6 +107,11 @@ enum xdp_buff_flags {
 	 * the buffer, and the stack parses only the copy.
 	 */
 	XDP_FLAGS_XSK_UMEM		= BIT(4),
+	/* An AF_XDP provider buffer that bpf_xdp_redirect_xsk() sends to the
+	 * socket of its queue, whatever the redirect info says. Drivers set
+	 * the flags of each packet anew, see xdp_init_buff().
+	 */
+	XDP_FLAGS_REDIRECT_XSK		= BIT(5),
 };
 
 struct xdp_buff {

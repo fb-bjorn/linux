@@ -4781,18 +4781,23 @@ err:
 
 static noinline int xdp_redirect_xsk_mp_traced(const struct net_device *dev,
 					       struct xdp_buff *xdp,
-					       const struct bpf_prog *prog,
-					       struct bpf_redirect_info *ri)
+					       const struct bpf_prog *prog)
 {
+	struct bpf_redirect_info *ri = bpf_net_ctx_get_ri();
 	enum bpf_map_type map_type = ri->map_type;
 	void *fwd = ri->tgt_value;
 	u32 index = ri->tgt_index;
 	u32 map_id = ri->map_id;
 	int err;
 
-	ri->map_id = 0;
-	ri->map_type = BPF_MAP_TYPE_UNSPEC;
-	err = xsk_mp_redirect(xdp, map_type, fwd);
+	/* bpf_xdp_redirect_xsk() takes no map */
+	if (xdp->flags & XDP_FLAGS_REDIRECT_XSK) {
+		map_type = BPF_MAP_TYPE_UNSPEC;
+		fwd = NULL;
+		index = 0;
+		map_id = 0;
+	}
+	err = xsk_mp_redirect(xdp);
 	if (err)
 		_trace_xdp_redirect_map_err(dev, prog, fwd, map_type, map_id,
 					    index, err);
@@ -4805,27 +4810,18 @@ static noinline int xdp_redirect_xsk_mp_traced(const struct net_device *dev,
 int xdp_do_redirect(struct net_device *dev, struct xdp_buff *xdp,
 		    const struct bpf_prog *xdp_prog)
 {
-	struct bpf_redirect_info *ri = bpf_net_ctx_get_ri();
-	enum bpf_map_type map_type;
+	struct bpf_redirect_info *ri;
 
 	if (static_branch_unlikely(&xsk_mp_key) &&
 	    xdp_buff_is_xsk_umem(xdp)) {
-		void *fwd;
-
 		if (trace_xdp_redirect_enabled() ||
 		    trace_xdp_redirect_err_enabled())
-			return xdp_redirect_xsk_mp_traced(dev, xdp, xdp_prog,
-							  ri);
-
-		map_type = ri->map_type;
-		fwd = ri->tgt_value;
-		ri->map_id = 0;
-		ri->map_type = BPF_MAP_TYPE_UNSPEC;
-		return xsk_mp_redirect(xdp, map_type, fwd);
+			return xdp_redirect_xsk_mp_traced(dev, xdp, xdp_prog);
+		return xsk_mp_redirect(xdp);
 	}
 
-	map_type = ri->map_type;
-	if (map_type == BPF_MAP_TYPE_XSKMAP)
+	ri = bpf_net_ctx_get_ri();
+	if (ri->map_type == BPF_MAP_TYPE_XSKMAP)
 		return __xdp_do_redirect_xsk(ri, dev, xdp, xdp_prog);
 
 	return __xdp_do_redirect_frame(ri, dev, xdp_convert_buff_to_frame(xdp),
@@ -12920,6 +12916,32 @@ __bpf_kfunc int bpf_xdp_pull_data(struct xdp_md *x, u32 len)
 }
 
 /**
+ * bpf_xdp_redirect_xsk() - Redirect to the AF_XDP socket of the queue
+ * @x: &xdp_md associated with the XDP buffer
+ * @flags: the lower two bits are the verdict for other buffers, as for
+ *	   bpf_redirect_map()
+ *
+ * A queue whose AF_XDP socket receives with explicit return has
+ * exactly that one socket, and its buffers may go nowhere else. Send the
+ * buffer there, without an XSKMAP.
+ *
+ * Return: XDP_REDIRECT, or the verdict in @flags if the queue has no such
+ * socket.
+ */
+__bpf_kfunc int bpf_xdp_redirect_xsk(struct xdp_md *x, u64 flags)
+{
+	struct xdp_buff *xdp = (struct xdp_buff *)x;
+
+	/* As bpf_redirect_map(), so that the other bits stay free */
+	if (unlikely(flags & ~(u64)XDP_TX))
+		return XDP_ABORTED;
+
+	if (!xdp_buff_is_xsk_umem(xdp))
+		return flags & XDP_TX;
+	return xsk_mp_kfunc_redirect(xdp, flags);
+}
+
+/**
  * bpf_icmp_send - Send an ICMP control message
  * @skb_ctx: Packet that triggered the control message
  * @type: ICMP type (only ICMP_DEST_UNREACH/ICMPV6_DEST_UNREACH supported)
@@ -13028,6 +13050,7 @@ BTF_KFUNCS_END(bpf_kfunc_check_set_skb_meta)
 BTF_KFUNCS_START(bpf_kfunc_check_set_xdp)
 BTF_ID_FLAGS(func, bpf_dynptr_from_xdp)
 BTF_ID_FLAGS(func, bpf_xdp_pull_data)
+BTF_ID_FLAGS(func, bpf_xdp_redirect_xsk)
 BTF_KFUNCS_END(bpf_kfunc_check_set_xdp)
 
 BTF_KFUNCS_START(bpf_kfunc_check_set_sock_addr)

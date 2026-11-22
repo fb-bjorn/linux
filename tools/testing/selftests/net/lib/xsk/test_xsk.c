@@ -2385,6 +2385,12 @@ static int xsk_reattach_xdp(struct ifobject *ifobj, struct bpf_program *xdp_prog
 	enum test_mode prev_mode = ifobj->mode;
 	int err;
 
+	/* With explicit return, all programs but XDP_DROP_HALF's redirect
+	 * through bpf_xdp_redirect_xsk()
+	 */
+	ifobj->xdp_progs->bss->redirect_xsk = opt_explicit_return &&
+					      ifobj->rx_on;
+
 	xsk_detach_xdp_program(ifobj->ifindex, mode_to_xdp_flags(ifobj->mode));
 	err = xsk_attach_xdp_program(xdp_prog, ifobj->ifindex, mode_to_xdp_flags(mode));
 	if (err) {

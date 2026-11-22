@@ -34,8 +34,9 @@ ethtool -G.
 
 With NETIF, each case that tests the rx role also runs with the local
 endpoint receiving in drv mode with explicit chunk return
-(XDP_UMEM_EXPLICIT_RETURN), e.g. test_xsk.er_SEND_RECEIVE. Both endpoints
-take -D, as the sender paces for it. They skip the case if NETIF cannot back
+(XDP_UMEM_EXPLICIT_RETURN), e.g. test_xsk.er_SEND_RECEIVE. Its programs
+then redirect with bpf_xdp_redirect_xsk(), except in XDP_DROP_HALF, which
+keeps the XSKMAP. Both endpoints take -D, as the sender paces for it. They skip the case if NETIF cannot back
 the queue with an AF_XDP memory provider.
 
 The UNALIGNED cases need 32 huge pages of 2 MiB on both hosts, and are
