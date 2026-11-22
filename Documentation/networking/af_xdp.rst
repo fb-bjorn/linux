@@ -871,9 +871,14 @@ change what the kernel relies on. The application may still change
 the packet at any time, also while the program runs: two reads of the
 same bytes may differ.
 
-Buffers of the bound queue may only go to its receiving socket. Every
-verdict but XDP_REDIRECT drops the packet, XDP_PASS included, and
-redirects to anything but the receiving socket fail.
+Buffers of the bound queue may only go to its receiving socket, or to
+the stack as a copy. XDP_PASS hands the stack a copy of the packet,
+and the stack parses only the copy. The copy has no device checksum
+and no RSS hash: the device computed them over bytes that the
+application may have changed since. A VLAN tag that the device
+stripped is put back as the driver reports it. Every other verdict
+but XDP_REDIRECT drops the packet, and redirects to anything but the
+receiving socket fail.
 
 Redirect through an XSKMAP entry that holds the receiving socket.
 

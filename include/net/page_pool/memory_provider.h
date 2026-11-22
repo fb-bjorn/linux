@@ -27,7 +27,8 @@ struct sk_buff;
  *	%PP_FLAG_ALLOW_XDP_ONLY_NETMEM, so header split is not needed, and
  *	native XDP may run next to them.
  *	XDP may read them, but userspace may write them at any time,
- *	so the kernel must keep its own data out of them.
+ *	so the kernel keeps its own data out of them, and the stack gets
+ *	copies of the packets it would keep.
  *	The core finds the &net_iov_area of such a provider at the start
  *	of &page_pool.mp_priv, which must point to a struct that begins
  *	with one. The driver uses the buffers of the queue from one

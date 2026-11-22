@@ -99,12 +99,13 @@ enum xdp_buff_flags {
 	 */
 	XDP_FLAGS_SINFO_EXT		= BIT(3),
 	/* XDP-only memory, see %MP_XDP_ONLY: the buffer may only go to the
-	 * AF_XDP socket of its queue. Userspace may write it at any time,
-	 * also while the kernel reads it. So the kernel takes bounds only
-	 * from its own fields, and only the XDP program and its helpers read
-	 * the bytes. A helper that checks bytes and reads them again later
-	 * must check a copy. Nothing builds a frame or an skb in the
-	 * buffer.
+	 * AF_XDP socket of its queue, or to the stack as a copy. Userspace
+	 * may write it at any time, also while the kernel reads it. So the
+	 * kernel takes bounds only from its own fields, and only the XDP
+	 * program, its helpers and the copy for XDP_PASS read the bytes. A
+	 * helper that checks bytes and reads them again later must check a
+	 * copy. Nothing builds a frame or an skb in the buffer, and the
+	 * stack parses only the copy.
 	 */
 	XDP_FLAGS_MP_XDP_ONLY		= BIT(4),
 };
@@ -812,6 +813,8 @@ static inline void xdp_clear_features_flag(struct net_device *dev)
 	xdp_set_features_flag(dev, 0);
 }
 
+u32 xdp_only_verdict(struct xdp_buff *xdp, u32 act);
+
 static __always_inline u32 bpf_prog_run_xdp(const struct bpf_prog *prog,
 					    struct xdp_buff *xdp)
 {
@@ -823,9 +826,8 @@ static __always_inline u32 bpf_prog_run_xdp(const struct bpf_prog *prog,
 
 	/* XDP-only buffers go to the AF_XDP socket of their queue only */
 	if (static_branch_unlikely(&xdp_only_mp_key) &&
-	    xdp_buff_is_xdp_only(xdp) &&
-	    (act == XDP_PASS || act == XDP_TX))
-		act = XDP_DROP;
+	    xdp_buff_is_xdp_only(xdp) && act != XDP_REDIRECT)
+		act = xdp_only_verdict(xdp, act);
 
 	if (static_branch_unlikely(&bpf_master_redirect_enabled_key)) {
 		if (act == XDP_TX && netif_is_bond_slave(xdp->rxq->dev))

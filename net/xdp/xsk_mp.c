@@ -48,7 +48,7 @@
  * first buffer. The kernel stores none of its own data in the chunks: the
  * shared info of a packet lives in the buffer pool, see %XDP_FLAGS_SINFO_EXT,
  * and the core turns every verdict that would build an skb or a frame in the
- * buffers into a drop.
+ * buffers into a drop, after a copy to the stack for XDP_PASS.
  */
 
 #include <linux/irq.h>
