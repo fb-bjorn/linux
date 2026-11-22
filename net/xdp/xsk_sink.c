@@ -65,6 +65,13 @@ struct xsk_sink {
 	spinlock_t lock;
 	struct xsk_queue *fq;
 	refcount_t refs;
+	/* Chunk of the last buffers the socket took in this NAPI poll, and
+	 * their number. Their references are dropped together, see
+	 * xsk_sink_drop_pend(). The last of them has the last RX descriptor
+	 * reserved: nothing reserves one between a buffer and its descriptor.
+	 */
+	struct net_iov *pend;
+	u32 pend_nr;
 	/* The socket that receives, set once */
 	struct xdp_sock *xs;
 	/* One node per chunk, on at most one list. Page pools add chunks
@@ -225,19 +232,24 @@ static void xsk_sink_give_back(struct xsk_sink *sink, struct xdp_sock *xs)
 	llist_add_batch(node, last, &sink->handed);
 }
 
-/* Drops the reference of the buffer of @niov that the socket took at the
- * last RX descriptor. Only the queue NAPI changes the count of a chunk that
- * delivers to the socket, so this needs no atomic.
+/* Drops the references of the buffers the socket took from one chunk. Only
+ * the queue NAPI changes the count of a chunk that delivers to the socket,
+ * so this needs no atomic.
  */
-static void xsk_sink_drop_buf(struct xsk_sink *sink, struct xdp_sock *xs,
-			      struct net_iov *niov)
+static void xsk_sink_drop_pend(struct xsk_sink *sink, struct xdp_sock *xs)
 {
+	struct net_iov *niov = sink->pend;
 	struct xdp_rxtx_ring *ring;
 	atomic_long_t *count;
 	long left;
 
+	if (!niov)
+		return;
+
+	sink->pend = NULL;
 	count = netmem_get_pp_ref_count_ref(net_iov_to_netmem(niov));
-	left = atomic_long_read(count) - 1;
+	left = atomic_long_read(count) - sink->pend_nr;
+	sink->pend_nr = 0;
 	if (left > 0) {
 		/* The device still uses it: its last put hands it off */
 		atomic_long_set(count, left);
@@ -245,8 +257,8 @@ static void xsk_sink_drop_buf(struct xsk_sink *sink, struct xdp_sock *xs,
 		return;
 	}
 
-	/* Free: back to userspace with this descriptor, still charged to its
-	 * page pool with the count of a free netmem
+	/* Free: back to userspace with the last descriptor, still charged to
+	 * its page pool with the count of a free netmem
 	 */
 	WARN_ON_ONCE(left < 0);
 	atomic_long_set(count, 1);
@@ -255,6 +267,18 @@ static void xsk_sink_drop_buf(struct xsk_sink *sink, struct xdp_sock *xs,
 	ring = (struct xdp_rxtx_ring *)xs->rx->ring;
 	ring->desc[(xs->rx->cached_prod - 1) & xs->rx->ring_mask].options |=
 		XDP_RX_CHUNK_FREE;
+}
+
+/* The socket takes a buffer of @niov at the next RX descriptor */
+static __always_inline void xsk_sink_take_buf(struct xsk_sink *sink,
+					      struct xdp_sock *xs,
+					      struct net_iov *niov)
+{
+	if (sink->pend != niov) {
+		xsk_sink_drop_pend(sink, xs);
+		sink->pend = niov;
+	}
+	sink->pend_nr++;
 }
 
 static netmem_ref xsk_sink_alloc_netmems(struct page_pool *pp, gfp_t gfp)
@@ -281,6 +305,7 @@ static netmem_ref xsk_sink_alloc_netmems(struct page_pool *pp, gfp_t gfp)
 	/* Pairs with xsk_sink_add_sock() */
 	xs = smp_load_acquire(&sink->xs);
 	if (xs && napi && !llist_empty(&sink->handed)) {
+		xsk_sink_drop_pend(sink, xs);
 		xsk_sink_give_back(sink, xs);
 		xskq_prod_submit(xs->rx);
 		xs->sk.sk_data_ready(&xs->sk);
@@ -714,9 +739,9 @@ static int xsk_sink_rcv(struct xsk_sink *sink, struct xdp_sock *xs,
 			       skb_frag_off(frag);
 			len = skb_frag_size(frag);
 		}
+		xsk_sink_take_buf(sink, xs, niov);
 		__xskq_prod_reserve_desc(xs->rx, addr, len,
 					 i + 1 < n ? XDP_PKT_CONTD : 0);
-		xsk_sink_drop_buf(sink, xs, niov);
 	}
 
 	if (empty) {
@@ -745,6 +770,7 @@ void xsk_sink_flush(struct xsk_sink *sink)
 	if (!xs)
 		return;
 
+	xsk_sink_drop_pend(sink, xs);
 	xsk_sink_give_back(sink, xs);
 }
 
