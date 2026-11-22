@@ -26,8 +26,9 @@ struct sk_buff;
  *	They back the RX page pools of the queue that set
  *	%PP_FLAG_ALLOW_XDP_ONLY_NETMEM, so header split is not needed, and
  *	native XDP may run next to them.
- *	XDP may read them, but userspace may write them at any time,
- *	so the kernel must keep its own data out of them.
+ *	XDP may read them, but userspace may write them at any time:
+ *	the kernel keeps its own data out of them, and the stack gets
+ *	copies of the packets it would keep.
  */
 enum mp_flags {
 	MP_XDP_ONLY		= BIT(0),
