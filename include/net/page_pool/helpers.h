@@ -513,7 +513,9 @@ static inline void page_pool_nid_changed(struct page_pool *pool, int new_nid)
  * kernel. This will only be the case if user space bound a memory provider (mp)
  * which returns unreadable memory to the queue served by the page pool.
  * If %PP_FLAG_ALLOW_UNREADABLE_NETMEM was set but there is no mp bound
- * this helper will return false. See also netif_rxq_has_unreadable_mp().
+ * this helper will return false. An XDP-only mp is unreadable here too,
+ * though netif_rxq_has_unreadable_mp() leaves it out, as its queue needs
+ * no header split.
  *
  * Return: true if memory allocated by the page pool may be unreadable
  */
