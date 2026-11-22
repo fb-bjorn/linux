@@ -162,9 +162,14 @@ static int xdp_umem_reg(struct xdp_umem *umem, struct xdp_umem_reg *mr)
 		 * - huge pages, or*
 		 * - using an IOMMU, or
 		 * - making sure the memory area is consecutive
-		 * but for now, we simply say "computer says no".
+		 * but for now, we simply say "computer says no". The device
+		 * layout says yes up to the largest page, if each chunk is
+		 * physically contiguous, as in a huge page, which bind
+		 * checks.
 		 */
-		return -EINVAL;
+		if (!(mr->flags & XDP_UMEM_EXPLICIT_RETURN) ||
+		    chunk_size > PAGE_SIZE << MAX_PAGE_ORDER)
+			return -EINVAL;
 	}
 
 	if (mr->flags & ~XDP_UMEM_FLAGS_VALID)
@@ -200,7 +205,7 @@ static int xdp_umem_reg(struct xdp_umem *umem, struct xdp_umem_reg *mr)
 		return -EINVAL;
 
 	if (mr->flags & XDP_UMEM_EXPLICIT_RETURN &&
-	    (unaligned_chunks || chunk_size != PAGE_SIZE || headroom))
+	    (unaligned_chunks || chunk_size < PAGE_SIZE || headroom))
 		return -EINVAL;
 
 	if (mr->flags & XDP_UMEM_TX_METADATA_LEN) {

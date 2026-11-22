@@ -451,14 +451,15 @@ static void xp_destroy_dma_map(struct xsk_dma_map *dma_map)
 
 static void __xp_dma_unmap(struct xsk_dma_map *dma_map, unsigned long attrs)
 {
+	size_t size = (size_t)dma_map->map_pages << PAGE_SHIFT;
 	dma_addr_t *dma;
 	u32 i;
 
-	for (i = 0; i < dma_map->dma_pages_cnt; i++) {
+	for (i = 0; i < dma_map->dma_pages_cnt; i += dma_map->map_pages) {
 		dma = &dma_map->dma_pages[i];
 		if (*dma) {
 			*dma &= ~XSK_NEXT_PG_CONTIG_MASK;
-			dma_unmap_page_attrs(dma_map->dev, *dma, PAGE_SIZE,
+			dma_unmap_page_attrs(dma_map->dev, *dma, size,
 					     DMA_BIDIRECTIONAL, attrs);
 			*dma = 0;
 		}
@@ -529,16 +530,33 @@ static int xp_init_dma_info(struct xsk_buff_pool *pool, struct xsk_dma_map *dma_
 	return 0;
 }
 
-int xp_dma_map(struct xsk_buff_pool *pool, struct device *dev,
-	       unsigned long attrs, struct page **pages, u32 nr_pages)
+static bool xp_pages_contig(struct page **pages, u32 nr_pages)
 {
+	unsigned long pfn = page_to_pfn(pages[0]);
+	u32 i;
+
+	for (i = 1; i < nr_pages; i++)
+		if (page_to_pfn(pages[i]) != pfn + i)
+			return false;
+	return true;
+}
+
+/* Maps @step pages at a time, which must be physically contiguous */
+static int __xp_dma_map(struct xsk_buff_pool *pool, struct device *dev,
+			unsigned long attrs, struct page **pages,
+			u32 nr_pages, u32 step)
+{
+	size_t size = (size_t)step << PAGE_SHIFT;
 	struct xsk_dma_map *dma_map;
 	dma_addr_t dma;
+	u32 i, j;
 	int err;
-	u32 i;
 
 	dma_map = xp_find_dma_map(pool);
 	if (dma_map) {
+		if (dma_map->map_pages != step)
+			return -EINVAL;
+
 		err = xp_init_dma_info(pool, dma_map);
 		if (err)
 			return err;
@@ -550,15 +568,22 @@ int xp_dma_map(struct xsk_buff_pool *pool, struct device *dev,
 	dma_map = xp_create_dma_map(dev, pool->netdev, nr_pages, pool->umem);
 	if (!dma_map)
 		return -ENOMEM;
+	dma_map->map_pages = step;
 
-	for (i = 0; i < dma_map->dma_pages_cnt; i++) {
-		dma = dma_map_page_attrs(dev, pages[i], 0, PAGE_SIZE,
+	for (i = 0; i < dma_map->dma_pages_cnt; i += step) {
+		if (step > 1 && !xp_pages_contig(&pages[i], step)) {
+			__xp_dma_unmap(dma_map, attrs);
+			return -EINVAL;
+		}
+
+		dma = dma_map_page_attrs(dev, pages[i], 0, size,
 					 DMA_BIDIRECTIONAL, attrs);
 		if (dma_mapping_error(dev, dma)) {
 			__xp_dma_unmap(dma_map, attrs);
 			return -ENOMEM;
 		}
-		dma_map->dma_pages[i] = dma;
+		for (j = 0; j < step; j++, dma += PAGE_SIZE)
+			dma_map->dma_pages[i + j] = dma;
 	}
 
 	if (pool->unaligned)
@@ -572,7 +597,24 @@ int xp_dma_map(struct xsk_buff_pool *pool, struct device *dev,
 
 	return 0;
 }
+
+int xp_dma_map(struct xsk_buff_pool *pool, struct device *dev,
+	       unsigned long attrs, struct page **pages, u32 nr_pages)
+{
+	return __xp_dma_map(pool, dev, attrs, pages, nr_pages, 1);
+}
 EXPORT_SYMBOL(xp_dma_map);
+
+/* Explicit return maps each chunk in one piece, so that a chunk larger
+ * than a page is one mapping, as the device page it backs, also for
+ * the syncs of the page pool
+ */
+int xp_dma_map_chunks(struct xsk_buff_pool *pool, struct device *dev,
+		      unsigned long attrs)
+{
+	return __xp_dma_map(pool, dev, attrs, pool->umem->pgs,
+			    pool->umem->npgs, pool->chunk_size >> PAGE_SHIFT);
+}
 
 static bool xp_addr_crosses_non_contig_pg(struct xsk_buff_pool *pool,
 					  u64 addr)

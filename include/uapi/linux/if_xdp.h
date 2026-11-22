@@ -51,11 +51,13 @@
  * buffer does not give its chunk back. A chunk is userspace's again
  * once an RX descriptor carries XDP_RX_CHUNK_RETURNED for it, or,
  * without a descriptor, when the receiving socket closes or the UMEM
- * stops backing the queue. Needs aligned page-sized chunks and no
- * headroom. TX descriptors may point anywhere in a chunk, each
- * completes on the completion ring, and a buffer that RX delivered may
- * go on TX. A chunk goes back on FILL once RX returned it, or never had
- * it, and no TX descriptor in it, on any socket, waits for completion.
+ * stops backing the queue. Needs aligned chunks of a power of two pages
+ * and no headroom. A chunk larger than a page backs one device page of
+ * its size, and must be contiguous for DMA, as in a huge page. TX
+ * descriptors may point anywhere in a chunk, each completes on the
+ * completion ring, and a buffer that RX delivered may go on TX. A chunk
+ * goes back on FILL once RX returned it, or never had it, and no TX
+ * descriptor in it, on any socket, waits for completion.
  */
 #define XDP_UMEM_EXPLICIT_RETURN	(1 << 4)
 
