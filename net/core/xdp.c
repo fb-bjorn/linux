@@ -15,6 +15,7 @@
 #include <linux/rhashtable.h>
 #include <linux/bug.h>
 #include <net/page_pool/helpers.h>
+#include <net/page_pool/memory_provider.h>
 
 #include <net/hotdata.h>
 #include <net/netdev_lock.h>
@@ -142,6 +143,14 @@ void xdp_rxq_info_unreg_mem_model(struct xdp_rxq_info *xdp_rxq)
 	}
 
 	xdp_unreg_mem_model(&xdp_rxq->mem);
+	/* Both belong to the provider, which may go away now. The pool of a
+	 * classic zero-copy queue owns its shared info, so leave that
+	 * pointer to xp_set_rxq_info().
+	 */
+	if (xdp_rxq->xdp_only_area) {
+		xdp_rxq->xdp_only_area = NULL;
+		xdp_rxq->ext_sinfo = NULL;
+	}
 }
 EXPORT_SYMBOL_GPL(xdp_rxq_info_unreg_mem_model);
 
@@ -332,10 +341,22 @@ err:
 	return ERR_PTR(errno);
 }
 
+/* The page pool has an MP_XDP_ONLY provider */
+static bool xdp_mem_is_xdp_only(enum xdp_mem_type type, void *allocator)
+{
+	struct page_pool *pp = allocator;
+
+	return type == MEM_TYPE_PAGE_POOL && pp && pp->mp_ops &&
+	       pp->mp_ops->flags & MP_XDP_ONLY;
+}
+
 int xdp_reg_mem_model(struct xdp_mem_info *mem,
 		      enum xdp_mem_type type, void *allocator)
 {
 	struct xdp_mem_allocator *xdp_alloc;
+
+	if (xdp_mem_is_xdp_only(type, allocator))
+		return -EOPNOTSUPP;
 
 	xdp_alloc = __xdp_reg_mem_model(mem, type, allocator);
 	if (IS_ERR(xdp_alloc))
@@ -344,14 +365,28 @@ int xdp_reg_mem_model(struct xdp_mem_info *mem,
 }
 EXPORT_SYMBOL_GPL(xdp_reg_mem_model);
 
+DEFINE_STATIC_KEY_FALSE(xdp_only_mp_key);
+EXPORT_SYMBOL_GPL(xdp_only_mp_key);
+
 int xdp_rxq_info_reg_mem_model(struct xdp_rxq_info *xdp_rxq,
 			       enum xdp_mem_type type, void *allocator)
 {
 	struct xdp_mem_allocator *xdp_alloc;
+	struct net_iov_area *area = NULL;
 
 	if (xdp_rxq->reg_state != REG_STATE_REGISTERED) {
 		WARN(1, "Missing register, driver bug");
 		return -EFAULT;
+	}
+
+	/* MP_XDP_ONLY providers put their net_iov_area first in mp_priv. As
+	 * userspace may write XDP-only buffers, the provider keeps their shared
+	 * info.
+	 */
+	if (xdp_mem_is_xdp_only(type, allocator)) {
+		area = ((struct page_pool *)allocator)->mp_priv;
+		if (WARN_ON_ONCE(!area->xdp_sinfo))
+			return -EINVAL;
 	}
 
 	xdp_alloc = __xdp_reg_mem_model(&xdp_rxq->mem, type, allocator);
@@ -360,6 +395,22 @@ int xdp_rxq_info_reg_mem_model(struct xdp_rxq_info *xdp_rxq,
 
 	if (type == MEM_TYPE_XSK_BUFF_POOL && allocator)
 		xsk_pool_set_rxq_info(allocator, xdp_rxq);
+
+	/* The queue only points to both, which live as long as the page
+	 * pool. Copies of the queue info need no care.
+	 */
+	xdp_rxq->xdp_only_area = area;
+	if (area) {
+		xdp_rxq->ext_sinfo = area->xdp_sinfo;
+		/* The driver publishes the queue to its buffers after this,
+		 * as mlx5 does when it starts the new channel, and a reader
+		 * of a buffer takes the queue with READ_ONCE(xdp->rxq), as
+		 * xdp_get_shared_info_from_buff() does: order the shared
+		 * info of the queue before the queue reaches a buffer, the
+		 * way xp_set_rxq_info() does for classic zero copy.
+		 */
+		smp_wmb();
+	}
 
 	if (trace_mem_connect_enabled() && xdp_alloc)
 		trace_mem_connect(xdp_alloc, xdp_rxq);
@@ -637,6 +688,10 @@ struct sk_buff *xdp_build_skb_from_buff(const struct xdp_buff *xdp)
 	struct sk_buff *skb;
 	u32 nr_frags = 0;
 	int metalen;
+
+	/* XDP-only buffers go to their AF_XDP socket, or nowhere */
+	if (unlikely(xdp_buff_is_xdp_only(xdp)))
+		return NULL;
 
 	if (unlikely(xdp_buff_has_frags(xdp))) {
 		sinfo = xdp_get_shared_info_from_buff(xdp);

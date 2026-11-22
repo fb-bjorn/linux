@@ -65,8 +65,13 @@ struct xdp_rxq_info {
 	u32 reg_state;
 	struct xdp_mem_info mem;
 	u32 frag_size;
+	/* Area of the MP_XDP_ONLY provider of the page pool, see
+	 * xdp_mark_xdp_only()
+	 */
+	struct net_iov_area *xdp_only_area;
 	/* Shared info of buffers with %XDP_FLAGS_SINFO_EXT, in the XSk buffer
-	 * pool, set by xsk_pool_set_rxq_info().
+	 * pool, set by xsk_pool_set_rxq_info(), or where an XDP-only memory
+	 * provider keeps it, set by xdp_rxq_info_reg_mem_model()
 	 */
 	struct skb_shared_info *ext_sinfo;
 } ____cacheline_aligned; /* perf critical, avoid false-sharing */
@@ -93,6 +98,15 @@ enum xdp_buff_flags {
 	 * must copy what it needs.
 	 */
 	XDP_FLAGS_SINFO_EXT		= BIT(3),
+	/* XDP-only memory, see %MP_XDP_ONLY: the buffer may only go to the
+	 * AF_XDP socket of its queue. Userspace may write it at any time,
+	 * also while the kernel reads it. So the kernel takes bounds only
+	 * from its own fields, and only the XDP program and its helpers read
+	 * the bytes. A helper that checks bytes and reads them again later
+	 * must check a copy. Nothing builds a frame or an skb in the
+	 * buffer.
+	 */
+	XDP_FLAGS_MP_XDP_ONLY		= BIT(4),
 };
 
 struct xdp_buff {
@@ -148,6 +162,14 @@ static __always_inline void xdp_buff_set_frag_unreadable(struct xdp_buff *xdp)
 	xdp->flags |= XDP_FLAGS_FRAGS_UNREADABLE;
 }
 
+static __always_inline bool xdp_buff_is_xdp_only(const struct xdp_buff *xdp)
+{
+	return !!(xdp->flags & XDP_FLAGS_MP_XDP_ONLY);
+}
+
+/* Enabled while an AF_XDP socket receives with explicit return */
+DECLARE_STATIC_KEY_FALSE(xdp_only_mp_key);
+
 static __always_inline u32 xdp_buff_get_skb_flags(const struct xdp_buff *xdp)
 {
 	return xdp->flags;
@@ -174,6 +196,26 @@ xdp_init_buff(struct xdp_buff *xdp, u32 frame_sz, struct xdp_rxq_info *rxq)
 	xdp->frame_sz = frame_sz;
 	xdp->flags = 0;
 #endif
+}
+
+/* Drivers take the address of a head buffer with xdp_netmem_address(),
+ * which for an AF_XDP memory provider lies in its XDP view, the UMEM, see
+ * &net_iov_area.xdp_vaddr. Mark such buffers before the driver adds
+ * fragments: their shared info lives in the queue, and they may only go to
+ * the AF_XDP socket of the queue.
+ */
+static __always_inline void xdp_mark_xdp_only(struct xdp_buff *xdp)
+{
+	struct net_iov_area *area = xdp->rxq->xdp_only_area;
+	unsigned long off;
+
+	off = (u8 *)xdp->data_hard_start - (u8 *)area->xdp_vaddr;
+	/* A byte-wide update would leave the next load of the flags two
+	 * stores to merge, which x86 cannot forward
+	 */
+	if (off < area->xdp_vsize)
+		WRITE_ONCE(xdp->flags, xdp->flags | XDP_FLAGS_MP_XDP_ONLY |
+				       XDP_FLAGS_SINFO_EXT);
 }
 
 /* XDP view of net_iovs: a memory provider may give XDP an address for its
@@ -216,6 +258,9 @@ static __always_inline void *xdp_frag_address(const skb_frag_t *frag)
 	return addr ? addr + skb_frag_off(frag) : NULL;
 }
 
+/* Marks XDP-only buffers in @xdp->flags too: call it after
+ * xdp_init_buff(), which clears the flags
+ */
 static __always_inline void
 xdp_prepare_buff(struct xdp_buff *xdp, unsigned char *hard_start,
 		 int headroom, int data_len, const bool meta_valid)
@@ -226,6 +271,10 @@ xdp_prepare_buff(struct xdp_buff *xdp, unsigned char *hard_start,
 	xdp->data = data;
 	xdp->data_end = data + data_len;
 	xdp->data_meta = meta_valid ? data : data + 1;
+
+	if (static_branch_unlikely(&xdp_only_mp_key) && xdp->rxq &&
+	    unlikely(xdp->rxq->xdp_only_area))
+		xdp_mark_xdp_only(xdp);
 }
 
 /* Reserve memory area at end-of data area.
@@ -351,8 +400,12 @@ static inline bool xdp_buff_add_frag(struct xdp_buff *xdp, netmem_ref netmem,
 
 	if (unlikely(netmem_is_pfmemalloc(netmem)))
 		xdp_buff_set_frag_pfmemalloc(xdp);
-	if (unlikely(netmem_is_net_iov(netmem)))
+	if (unlikely(netmem_is_net_iov(netmem))) {
 		xdp_buff_set_frag_unreadable(xdp);
+		/* XDP-only memory may only go to the socket of its queue */
+		if (netmem_to_net_iov(netmem)->type == NET_IOV_XSK)
+			xdp->flags |= XDP_FLAGS_MP_XDP_ONLY;
+	}
 
 	return true;
 }
@@ -480,6 +533,13 @@ int xdp_update_frame_from_buff(const struct xdp_buff *xdp,
 		XDP_WARN("Driver BUG: missing reserved tailroom");
 		return -ENOSPC;
 	}
+
+	/* XDP-only buffers go to their AF_XDP socket, or nowhere. They
+	 * exist only while the key is on.
+	 */
+	if (static_branch_unlikely(&xdp_only_mp_key) &&
+	    xdp_buff_is_xdp_only(xdp))
+		return -EFAULT;
 
 	xdp_frame->data = xdp->data;
 	xdp_frame->len  = xdp->data_end - xdp->data;
@@ -760,6 +820,12 @@ static __always_inline u32 bpf_prog_run_xdp(const struct bpf_prog *prog,
 	 * for accessing map entries.
 	 */
 	u32 act = __bpf_prog_run(prog, xdp, BPF_DISPATCHER_FUNC(xdp));
+
+	/* XDP-only buffers go to the AF_XDP socket of their queue only */
+	if (static_branch_unlikely(&xdp_only_mp_key) &&
+	    xdp_buff_is_xdp_only(xdp) &&
+	    (act == XDP_PASS || act == XDP_TX))
+		act = XDP_DROP;
 
 	if (static_branch_unlikely(&bpf_master_redirect_enabled_key)) {
 		if (act == XDP_TX && netif_is_bond_slave(xdp->rxq->dev))
