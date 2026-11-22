@@ -165,7 +165,9 @@ void bnxt_tx_int_xdp(struct bnxt *bp, struct bnxt_napi *bnapi, int budget)
 
 	bnapi->events &= ~BNXT_TX_CMP_EVENT;
 	WRITE_ONCE(txr->tx_cons, tx_cons);
-	if (rx_doorbell_needed) {
+	/* A queue restart drains the ring after it freed the RX ring */
+	if (rx_doorbell_needed &&
+	    READ_ONCE(txr->dev_state) != BNXT_DEV_STATE_CLOSING) {
 		tx_buf = &txr->tx_buf_ring[RING_TX(bp, last_tx_cons)];
 		bnxt_db_write(bp, &rxr->rx_db, tx_buf->rx_prod);
 
@@ -275,7 +277,9 @@ bool bnxt_rx_xdp(struct bnxt *bp, struct bnxt_rx_ring_info *rxr, u16 cons,
 			tx_needed += sinfo->nr_frags;
 		}
 
-		if (tx_avail < tx_needed) {
+		/* A queue restart drains the ring, see bnxt_drain_xdp_tx() */
+		if (tx_avail < tx_needed ||
+		    READ_ONCE(txr->dev_state) == BNXT_DEV_STATE_CLOSING) {
 			trace_xdp_exception(bp->dev, xdp_prog, act);
 			bnxt_xdp_buff_frags_free(rxr, xdp);
 			bnxt_reuse_rx_data(rxr, cons, page);

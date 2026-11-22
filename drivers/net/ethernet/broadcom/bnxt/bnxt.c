@@ -12057,7 +12057,9 @@ static int bnxt_tx_queue_start(struct bnxt *bp, int idx)
 		txr->kick_pending = 0;
 		txr->kick_txbd0 = NULL;
 start_tx:
-		WRITE_ONCE(txr->dev_state, 0);
+		/* A ring that faulted stays closed until the reset */
+		if (!bnapi->tx_fault)
+			WRITE_ONCE(txr->dev_state, 0);
 		synchronize_net();
 
 		if (bnapi->flags & BNXT_NAPI_FLAG_XDP)
@@ -16839,6 +16841,73 @@ static void bnxt_copy_rx_ring(struct bnxt *bp,
 	dst->rx_agg_bmap = src->rx_agg_bmap;
 }
 
+static void bnxt_free_xdp_tx_frags(struct bnxt *bp,
+				   struct bnxt_tx_ring_info *txr,
+				   struct page_pool *pool)
+{
+	struct bnxt_sw_tx_bd *tx_buf, *frag;
+	u16 cons;
+	int j;
+
+	for (cons = txr->tx_cons; cons != txr->tx_prod; cons = NEXT_TX(cons)) {
+		tx_buf = &txr->tx_buf_ring[RING_TX(bp, cons)];
+		if (tx_buf->action != XDP_TX)
+			continue;
+
+		tx_buf->action = 0;
+		for (j = 0; j < tx_buf->nr_frags; j++) {
+			cons = NEXT_TX(cons);
+			frag = &txr->tx_buf_ring[RING_TX(bp, cons)];
+			page_pool_put_full_page(pool, frag->page, false);
+			frag->page = NULL;
+		}
+	}
+}
+
+/* XDP_TX holds buffers of the RX ring and its producer, which a queue
+ * restart replaces. bnxt_queue_quiesce() closes the XDP ring with the
+ * VNIC, before it frees the RX ring, so that XDP_TX and ndo_xdp_xmit()
+ * add nothing more and completions ring no RX doorbell: let the NAPI
+ * complete what the ring holds while it still runs. A ring that does not
+ * drain in time is handled as a TX fault: freed, so that the device lets
+ * go of the old buffers, with its late completions ignored, until a reset.
+ */
+static void bnxt_drain_xdp_tx(struct bnxt *bp, struct bnxt_napi *bnapi)
+{
+	struct bnxt_tx_ring_info *txr = bnapi->tx_ring[0];
+	int i;
+
+	/* A faulted ring completes nothing until the reset */
+	if (bnapi->tx_fault)
+		return;
+
+	/* ndo_xdp_xmit() may have queued frames without a doorbell, for a
+	 * flush that the closed ring then refused. The synchronize_net() in
+	 * bnxt_queue_quiesce() waited for their senders, so post them.
+	 */
+	wmb();
+	bnxt_db_write(bp, &txr->tx_db, READ_ONCE(txr->tx_prod));
+
+	for (i = 0; i < 1000; i++) {
+		if (READ_ONCE(txr->tx_cons) == READ_ONCE(txr->tx_prod))
+			return;
+		usleep_range(500, 1000);
+	}
+
+	netdev_warn_once(bp->dev, "XDP ring %d did not drain, resetting\n",
+			 bnapi->index);
+	bnapi->tx_fault = 1;
+	bnxt_hwrm_tx_ring_free(bp, txr, true);
+	/* The NAPI ignores completions once it sees the fault, and the
+	 * reset frees only the XDP_REDIRECT frames of an XDP ring, so give
+	 * the fragments of XDP_TX back to the page pool of the RX ring that
+	 * is going away
+	 */
+	synchronize_net();
+	bnxt_free_xdp_tx_frags(bp, txr, bnapi->rx_ring->page_pool);
+	bnxt_queue_sp_work(bp, BNXT_RESET_TASK_SP_EVENT);
+}
+
 /* Takes RX queue @idx off the VNICs, frees its firmware rings, disables
  * its NAPI and returns its buffers, as a stopped queue is. A start that
  * failed part way calls this too, so only what is there gets freed.
@@ -16858,6 +16927,10 @@ static void bnxt_queue_quiesce(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 		bnxt_set_vnic_mru_p5(bp, vnic, 0, idx);
 	}
 	bnxt_set_rss_ctx_vnic_mru(bp, 0, idx);
+	/* See bnxt_drain_xdp_tx() */
+	if (bnapi->flags & BNXT_NAPI_FLAG_XDP)
+		WRITE_ONCE(bnapi->tx_ring[0]->dev_state,
+			   BNXT_DEV_STATE_CLOSING);
 	/* Make sure NAPI sees that the VNIC is disabled */
 	synchronize_net();
 	cpr = &bnapi->cp_ring;
@@ -16865,6 +16938,8 @@ static void bnxt_queue_quiesce(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 	bnxt_hwrm_rx_ring_free(bp, rxr, false);
 	bnxt_hwrm_rx_agg_ring_free(bp, rxr, false);
 
+	if (bnapi->flags & BNXT_NAPI_FLAG_XDP)
+		bnxt_drain_xdp_tx(bp, bnapi);
 	if (bp->flags & BNXT_FLAG_SHARED_RINGS)
 		bnxt_tx_queue_stop(bp, idx);
 
