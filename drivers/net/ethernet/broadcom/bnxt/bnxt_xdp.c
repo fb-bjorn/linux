@@ -549,3 +549,42 @@ int bnxt_xdp_rx_hash(const struct xdp_md *ctx, u32 *hash,
 	*rss_type = hash_type;
 	return 0;
 }
+
+int bnxt_xdp_rx_vlan_tag(const struct xdp_md *ctx, __be16 *vlan_proto,
+			 u16 *vlan_tci)
+{
+	const struct bnxt_xdp_buff *xdp = (void *)ctx;
+	const struct rx_cmp_ext *rxcmp1 = xdp->rxcmp1;
+	const struct rx_cmp *rxcmp = xdp->rxcmp;
+	u32 meta_data, tpid_sel;
+
+	if (!rxcmp || !rxcmp1)
+		return -ENODATA;
+
+	/* As bnxt_rx_vlan() reads it */
+	if (xdp->cmp_type == CMP_TYPE_RX_L2_CMP) {
+		if (!(rxcmp1->rx_cmp_flags2 &
+		      cpu_to_le32(RX_CMP_FLAGS2_META_FORMAT_VLAN)))
+			return -ENODATA;
+		meta_data = le32_to_cpu(rxcmp1->rx_cmp_meta_data);
+		*vlan_tci = meta_data & RX_CMP_FLAGS2_METADATA_TCI_MASK;
+		meta_data >>= RX_CMP_FLAGS2_METADATA_TPID_SFT;
+		*vlan_proto = htons(meta_data);
+	} else if (xdp->cmp_type == CMP_TYPE_RX_L2_V3_CMP) {
+		if (!RX_CMP_VLAN_VALID(rxcmp))
+			return -ENODATA;
+		tpid_sel = RX_CMP_VLAN_TPID_SEL(rxcmp);
+		if (tpid_sel == RX_CMP_METADATA1_TPID_8021Q)
+			*vlan_proto = htons(ETH_P_8021Q);
+		else if (tpid_sel == RX_CMP_METADATA1_TPID_8021AD)
+			*vlan_proto = htons(ETH_P_8021AD);
+		else
+			return -EPROTO;
+		*vlan_tci = RX_CMP_METADATA0_TCI(rxcmp1);
+	} else {
+		return -ENODATA;
+	}
+
+	/* Stripped, but not a tag the stack knows: bnxt_rx_vlan() drops */
+	return eth_type_vlan(*vlan_proto) ? 0 : -EPROTO;
+}
