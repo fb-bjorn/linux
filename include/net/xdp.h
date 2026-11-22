@@ -98,12 +98,13 @@ enum xdp_buff_flags {
 	 */
 	XDP_FLAGS_SINFO_EXT		= BIT(3),
 	/* UMEM of the AF_XDP socket of the queue, through its memory
-	 * provider. The buffer may only go to that socket. Userspace may
-	 * write it at any time, also while the kernel reads it. So the
-	 * kernel takes bounds only from its own fields, and only the XDP
-	 * program and its helpers read the bytes. A helper that checks bytes
-	 * and reads them again later must check a copy. Nothing builds a
-	 * frame or an skb in the buffer.
+	 * provider. The buffer may only go to that socket, or to the stack
+	 * as a copy. Userspace may write it at any time, also while the
+	 * kernel reads it. So the kernel takes bounds only from its own
+	 * fields, and only the XDP program, its helpers and the copy for
+	 * XDP_PASS read the bytes. A helper that checks bytes and reads them
+	 * again later must check a copy. Nothing builds a frame or an skb in
+	 * the buffer, and the stack parses only the copy.
 	 */
 	XDP_FLAGS_XSK_UMEM		= BIT(4),
 };
@@ -809,6 +810,8 @@ static inline void xdp_clear_features_flag(struct net_device *dev)
 	xdp_set_features_flag(dev, 0);
 }
 
+u32 xsk_mp_verdict(struct xdp_buff *xdp, u32 act);
+
 static __always_inline u32 bpf_prog_run_xdp(const struct bpf_prog *prog,
 					    struct xdp_buff *xdp)
 {
@@ -820,9 +823,8 @@ static __always_inline u32 bpf_prog_run_xdp(const struct bpf_prog *prog,
 
 	/* AF_XDP provider buffers go only to the socket of their queue */
 	if (static_branch_unlikely(&xsk_mp_key) &&
-	    xdp_buff_is_xsk_umem(xdp) &&
-	    (act == XDP_PASS || act == XDP_TX))
-		act = XDP_DROP;
+	    xdp_buff_is_xsk_umem(xdp) && act != XDP_REDIRECT)
+		act = xsk_mp_verdict(xdp, act);
 
 	if (static_branch_unlikely(&bpf_master_redirect_enabled_key)) {
 		if (act == XDP_TX && netif_is_bond_slave(xdp->rxq->dev))

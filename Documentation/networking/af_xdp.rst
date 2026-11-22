@@ -822,8 +822,8 @@ Setting up
   than one buffer.
 
 * The bind needs CAP_NET_ADMIN in the initial user namespace, or it
-  fails with EPERM, as the program of the queue then drops every packet
-  that it does not redirect to the socket, and cannot be detached.
+  fails with EPERM, as the stack then gets only copies of the packets
+  of the queue, and its program cannot be detached.
 
 * XDP_COPY and XDP_ZEROCOPY fail with EOPNOTSUPP, as this mode is
   neither, and XDP_OPTIONS reports no XDP_OPTIONS_ZEROCOPY. The bind
@@ -848,10 +848,18 @@ Setting up
 The XDP program
 ---------------
 
-Buffers of the bound queue may only go to its receiving socket, through
-an XSKMAP entry. Every other verdict or redirect drops the packet,
-XDP_PASS included. A queue without a receiving socket drops every
-packet.
+Buffers of the bound queue may only go to its receiving socket, or to
+the stack as a copy. XDP_PASS hands the stack a copy of the packet,
+and the stack parses only the copy. The copy has no device checksum
+and no RSS hash: the device computed them over bytes that the
+application may have changed since. A VLAN tag that the device
+stripped is put back as the driver reports it, if it is an 802.1Q or
+802.1ad tag. A device that strips tags but cannot report them drops
+the packet. Every other verdict or redirect drops the packet. A queue
+without a receiving socket drops every packet that its program
+redirects.
+
+Redirect through an XSKMAP entry that holds the receiving socket.
 
 Receiving
 ---------

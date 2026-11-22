@@ -6,7 +6,9 @@
 #include <linux/bpf.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
+#include <linux/etherdevice.h>
 #include <linux/filter.h>
+#include <linux/if_vlan.h>
 #include <linux/types.h>
 #include <linux/mm.h>
 #include <linux/netdevice.h>
@@ -362,6 +364,91 @@ EXPORT_SYMBOL_GPL(xdp_reg_mem_model);
 
 DEFINE_STATIC_KEY_FALSE(xsk_mp_key);
 EXPORT_SYMBOL_GPL(xsk_mp_key);
+
+/* Hands the stack a copy of an AF_XDP provider buffer: the stack then
+ * reads no memory that userspace may write, and parses what the copy
+ * holds.
+ */
+static void xsk_mp_pass(struct xdp_buff *xdp)
+{
+	const struct xdp_md *ctx = (const struct xdp_md *)xdp;
+	u32 len = xdp_get_buff_len(xdp), metalen = 0;
+	struct net_device *dev = xdp->rxq->dev;
+	const struct xdp_metadata_ops *ops;
+	struct sk_buff *skb;
+	__be16 proto;
+	int err;
+	u16 tci;
+
+	if (!xdp_data_meta_unsupported(xdp))
+		metalen = xdp->data - xdp->data_meta;
+
+	skb = len >= ETH_HLEN ? netdev_alloc_skb(dev, metalen + len) : NULL;
+	if (unlikely(!skb)) {
+		dev_core_stats_rx_dropped_inc(dev);
+		return;
+	}
+	skb_reserve(skb, metalen);
+	bpf_xdp_copy_buf(xdp, 0, skb_put(skb, len), len, false);
+	if (metalen) {
+		memcpy(skb->data - metalen, xdp->data_meta, metalen);
+		skb_metadata_set(skb, metalen);
+	}
+
+	/* The device checksum and RSS hash cover bytes that userspace may
+	 * have changed since: the stack works them out from the copy. The
+	 * tag the device stripped is not in the bytes.
+	 */
+	ops = dev->xdp_metadata_ops;
+	if (ops && ops->xmo_rx_vlan_tag)
+		err = ops->xmo_rx_vlan_tag(ctx, &proto, &tci);
+	else if (dev->features & (NETIF_F_HW_VLAN_CTAG_RX |
+				  NETIF_F_HW_VLAN_STAG_RX))
+		err = -EOPNOTSUPP;
+	else
+		err = -ENODATA;
+	if (!err && !eth_type_vlan(proto))
+		err = -EPROTONOSUPPORT;
+	if (!err) {
+		__vlan_hwaccel_put_tag(skb, proto, tci);
+	} else if (err != -ENODATA) {
+		/* The device stripped a tag it cannot report, or one that the
+		 * stack does not take
+		 */
+		kfree_skb(skb);
+		dev_core_stats_rx_dropped_inc(dev);
+		return;
+	}
+	skb_record_rx_queue(skb, xdp->rxq->queue_index);
+	skb->protocol = eth_type_trans(skb, dev);
+	netif_rx(skb);
+}
+
+/**
+ * xsk_mp_verdict - carry out a verdict on an AF_XDP memory provider buffer
+ * @xdp: buffer with %XDP_FLAGS_XSK_UMEM
+ * @act: verdict of the program, other than XDP_REDIRECT
+ *
+ * The buffer goes to the AF_XDP socket of its queue or nowhere. For
+ * XDP_PASS, the stack gets a copy of the packet.
+ *
+ * Return: XDP_DROP for XDP_PASS and XDP_TX, so that the driver puts the
+ * buffer back. Other verdicts stay: the driver drops those buffers too,
+ * and traces aborts.
+ */
+u32 xsk_mp_verdict(struct xdp_buff *xdp, u32 act)
+{
+	switch (act) {
+	case XDP_PASS:
+		xsk_mp_pass(xdp);
+		fallthrough;
+	case XDP_TX:
+		return XDP_DROP;
+	default:
+		return act;
+	}
+}
+EXPORT_SYMBOL_GPL(xsk_mp_verdict);
 
 int xdp_rxq_info_reg_mem_model(struct xdp_rxq_info *xdp_rxq,
 			       enum xdp_mem_type type, void *allocator)
