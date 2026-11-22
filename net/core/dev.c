@@ -11192,6 +11192,7 @@ bool dev_has_xdp_only_mp(const struct net_device *dev)
 
 	return false;
 }
+EXPORT_SYMBOL_GPL(dev_has_xdp_only_mp);
 
 u32 dev_get_min_mp_channel_count(const struct net_device *dev)
 {

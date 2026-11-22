@@ -561,6 +561,7 @@ int bnxt_dl_eswitch_mode_set(struct devlink *devlink, u16 mode,
 			     struct netlink_ext_ack *extack)
 {
 	struct bnxt *bp = bnxt_get_bp_from_dl(devlink);
+	bool xdp_only;
 	int ret = 0;
 
 	if (bp->eswitch_mode == mode) {
@@ -579,6 +580,15 @@ int bnxt_dl_eswitch_mode_set(struct devlink *devlink, u16 mode,
 		if (bp->hwrm_spec_code < 0x10803) {
 			netdev_warn(bp->dev, "FW does not support SRIOV E-Switch SWITCHDEV mode\n");
 			return -ENOTSUPP;
+		}
+
+		/* See bnxt_alloc_rx_page_pool() */
+		netdev_lock(bp->dev);
+		xdp_only = dev_has_xdp_only_mp(bp->dev);
+		netdev_unlock(bp->dev);
+		if (xdp_only) {
+			NL_SET_ERR_MSG_MOD(extack, "An XDP-only memory provider is in use");
+			return -EBUSY;
 		}
 
 		/* Create representors for existing VFs */

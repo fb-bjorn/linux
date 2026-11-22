@@ -3951,8 +3951,10 @@ static int bnxt_alloc_rx_page_pool(struct bnxt *bp,
 	pp.dma_dir = bp->rx_dir;
 	pp.max_len = PAGE_SIZE << pp.order;
 	pp.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV |
-		   PP_FLAG_ALLOW_UNREADABLE_NETMEM |
-		   PP_FLAG_ALLOW_XDP_ONLY_NETMEM;
+		   PP_FLAG_ALLOW_UNREADABLE_NETMEM;
+	/* The copy that XDP_PASS gives the stack cannot reach a representor */
+	if (bp->eswitch_mode == DEVLINK_ESWITCH_MODE_LEGACY)
+		pp.flags |= PP_FLAG_ALLOW_XDP_ONLY_NETMEM;
 	pp.queue_idx = rxr->bnapi->index;
 
 	pool = page_pool_create(&pp);
