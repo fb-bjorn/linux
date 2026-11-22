@@ -430,8 +430,8 @@ the UMEM. If you set this to N bytes, it means that the packet will
 start N bytes into the buffer leaving the first N bytes for the
 application to use. The final option is the flags field, but it will
 be dealt with in separate sections for each UMEM flag. With the
-XDP_UMEM_DRV_LAYOUT flag, chunks are pages that the device fills in
-its own layout, see the "Device Buffer Layout" section.
+XDP_UMEM_DRV_LAYOUT flag, chunks are one or more pages that the device
+fills in its own layout, see the "Device Buffer Layout" section.
 
 SO_BINDTODEVICE setsockopt
 --------------------------
@@ -784,11 +784,16 @@ can restart a queue.
 Setting up
 ----------
 
-* Register the UMEM with XDP_UMEM_DRV_LAYOUT, aligned chunks of
-  PAGE_SIZE, and no headroom. The UMEM must hold more chunks than the
-  queue keeps posted to the device and in its page pool cache, 128
-  chunks with 4K pages, or the bind fails with ENOSPC. The first
-  number depends on the driver, the ring size and the MTU.
+* Register the UMEM with XDP_UMEM_DRV_LAYOUT, aligned chunks of a
+  power of two pages, and no headroom. A chunk larger than a page backs
+  one device page of its size: it must be contiguous and naturally
+  aligned for DMA, as in a huge page with no IOMMU or one in identity
+  mode, and the driver must take RX pages of that size, or the bind
+  fails. Larger chunks hold more packets each, so the kernel hands
+  back fewer of them. The UMEM must hold more chunks than the queue
+  keeps posted to the device and in its page pool cache, 128 chunks
+  with 4K pages, or the bind fails with ENOSPC. The first number
+  depends on the driver, the ring size and the MTU.
 
 * Attach a native XDP program to the device itself through netlink,
   not through a BPF link or an upper device such as a bond, before the

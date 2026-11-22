@@ -45,14 +45,16 @@
  */
 #define XDP_UMEM_TX_METADATA_LEN	(1 << 2)
 
-/* RX buffers follow the device's layout: a page-sized chunk may hold
- * several of them, a packet may span chunks, and the device picks the
- * offsets. A FILL entry lends a chunk to the kernel, and an RX descriptor
- * with XDP_RX_CHUNK_FREE gives it back. Needs aligned page-sized chunks and
- * no headroom. TX descriptors may point anywhere in a chunk, each completes
- * on the completion ring, and a buffer that RX delivered may go on TX. A
- * chunk goes on FILL once RX gave it back, or never had it, and no TX
- * descriptor in it, on any socket, waits for completion.
+/* RX buffers follow the device's layout: a chunk may hold several of
+ * them, a packet may span chunks, and the device picks the offsets. A FILL
+ * entry lends a chunk to the kernel, and an RX descriptor with
+ * XDP_RX_CHUNK_FREE gives it back. Needs aligned chunks of a power of two
+ * pages and no headroom. A chunk larger than a page backs one device page
+ * of its size, and must be contiguous for DMA, as in a huge page. TX
+ * descriptors may point anywhere in a chunk, each completes on the
+ * completion ring, and a buffer that RX delivered may go on TX. A chunk
+ * goes on FILL once RX gave it back, or never had it, and no TX descriptor
+ * in it, on any socket, waits for completion.
  */
 #define XDP_UMEM_DRV_LAYOUT		(1 << 4)
 

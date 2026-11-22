@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /* AF_XDP RX and TX in the device's buffer layout
  *
- * Userspace lends page-sized UMEM chunks through the FILL ring. Each chunk
- * becomes a net_iov of a page pool memory provider, and the device splits it
- * as it splits pages: a chunk may hold several RX buffers, and a packet may
- * span chunks. Each buffer of a packet that XDP redirects to the socket
- * becomes one RX descriptor, at the address the device chose.
+ * Userspace lends UMEM chunks of a power of two pages through the FILL ring.
+ * Each chunk becomes a net_iov of a page pool memory provider, a page of the
+ * pool's order, and the device splits it as it splits pages: a chunk may hold
+ * several RX buffers, and a packet may span chunks. Each buffer of a packet
+ * that XDP redirects to the socket becomes one RX descriptor, at the address
+ * the device chose.
  *
  * The socket drops the page pool reference of each buffer it takes. A chunk
  * goes back to userspace once nothing in the kernel uses it, if a buffer of
@@ -114,11 +115,15 @@ static void xsk_sink_put(struct xsk_sink *sink)
 static int xsk_sink_init(struct page_pool *pp)
 {
 	struct xsk_sink *sink = pp->mp_priv;
+	unsigned int shift = sink->area.xdp_shift;
 
-	/* Each net_iov is one chunk, mapped for one device */
-	if (pp->p.order)
-		return -E2BIG;
-	if (pp->p.dev != sink->dev || pp->p.offset + pp->p.max_len > PAGE_SIZE)
+	/* Each net_iov is one chunk, a page of the pool's order, mapped for
+	 * one device
+	 */
+	if (pp->p.order + PAGE_SHIFT != shift)
+		return -EINVAL;
+	if (pp->p.dev != sink->dev ||
+	    pp->p.offset + pp->p.max_len > BIT(shift))
 		return -EINVAL;
 	/* Rings that keep every chunk posted leave none to replace the ones
 	 * the device filled: mlx5 posts about 16K pages per queue at MTU
@@ -143,6 +148,7 @@ static void xsk_sink_destroy(struct page_pool *pp)
 static u32 xsk_sink_take_fill(struct xsk_sink *sink, struct page_pool *pp)
 {
 	struct net_iov *niov, *niovs = sink->area.niovs;
+	unsigned int shift = sink->area.xdp_shift;
 	u32 i, entries, cons, mask, nr, n = 0;
 	struct xsk_queue *fq = sink->fq;
 	struct xdp_umem_ring *ring;
@@ -165,15 +171,14 @@ static u32 xsk_sink_take_fill(struct xsk_sink *sink, struct page_pool *pp)
 		/* Its net_iov is likely out of the cache */
 		if (i + XSK_SINK_PREFETCH < entries) {
 			ahead = ring->desc[(cons + i + XSK_SINK_PREFETCH) &
-					   mask] >> PAGE_SHIFT;
+					   mask] >> shift;
 			prefetchw(&niovs[min_t(u64, ahead, nr - 1)]);
 		}
 
 		addr = ring->desc[(cons + i) & mask];
-		niov = &niovs[array_index_nospec((u32)(addr >> PAGE_SHIFT),
-						 nr)];
+		niov = &niovs[array_index_nospec((u32)(addr >> shift), nr)];
 		/* A chunk lent twice would be in two places at once */
-		if (unlikely(addr >= (u64)nr << PAGE_SHIFT ||
+		if (unlikely(addr >= (u64)nr << shift ||
 			     READ_ONCE(niov->mp_state) == XSK_SINK_LENT)) {
 			fq->invalid_descs++;
 			continue;
@@ -231,6 +236,7 @@ static u32 xsk_sink_take_released(struct xsk_sink *sink, struct page_pool *pp,
  */
 static void xsk_sink_give_back(struct xsk_sink *sink, struct xdp_sock *xs)
 {
+	unsigned int shift = sink->area.xdp_shift;
 	struct llist_node *node, *last;
 	u32 idx;
 
@@ -242,7 +248,7 @@ static void xsk_sink_give_back(struct xsk_sink *sink, struct xdp_sock *xs)
 		idx = node - sink->nodes;
 		node = node->next;
 		WRITE_ONCE(sink->area.niovs[idx].mp_state, XSK_SINK_USER);
-		__xskq_prod_reserve_desc(xs->rx, (u64)idx << PAGE_SHIFT, 0,
+		__xskq_prod_reserve_desc(xs->rx, (u64)idx << shift, 0,
 					 XDP_RX_CHUNK_FREE);
 	}
 	if (!node)
@@ -258,7 +264,8 @@ static void xsk_sink_give_back(struct xsk_sink *sink, struct xdp_sock *xs)
  * the queue NAPI changes the count of a chunk that delivers to the socket,
  * so this needs no atomic.
  */
-static void xsk_sink_drop_pend(struct xsk_sink *sink, struct xdp_sock *xs)
+static __always_inline void xsk_sink_drop_pend(struct xsk_sink *sink,
+					       struct xdp_sock *xs)
 {
 	struct net_iov *niov = sink->pend;
 	struct xdp_rxtx_ring *ring;
@@ -467,6 +474,26 @@ static const struct memory_provider_ops xsk_sink_ops = {
 	.flags		= MP_XDP_ONLY,
 };
 
+/* DMA address of chunk @idx, if it is contiguous and aligned for DMA as a
+ * page of its size is. Chunks larger than a page need that, as in a huge
+ * page with no IOMMU or one in identity mode.
+ */
+static bool xsk_sink_chunk_dma(struct xsk_buff_pool *pool, u32 idx,
+			       dma_addr_t *dma)
+{
+	u32 i, n = pool->chunk_size >> PAGE_SHIFT;
+	dma_addr_t *pages = &pool->dma_pages[(u64)idx * n];
+
+	*dma = pages[0] & ~XSK_NEXT_PG_CONTIG_MASK;
+	if (*dma & (pool->chunk_size - 1))
+		return false;
+	for (i = 1; i < n; i++)
+		if ((pages[i] & ~XSK_NEXT_PG_CONTIG_MASK) !=
+		    *dma + ((dma_addr_t)i << PAGE_SHIFT))
+			return false;
+	return true;
+}
+
 static struct xsk_sink *xsk_sink_create(struct xsk_buff_pool *pool,
 					struct device *dev)
 {
@@ -490,10 +517,10 @@ static struct xsk_sink *xsk_sink_create(struct xsk_buff_pool *pool,
 	}
 
 	sink->area.num_niovs = nr;
-	/* Chunks are pages, see XDP_UMEM_DRV_LAYOUT */
+	/* One mapping of the whole UMEM: each chunk is contiguous in it */
 	sink->area.xdp_vaddr = pool->addrs;
-	sink->area.xdp_vsize = (size_t)nr << PAGE_SHIFT;
-	sink->area.xdp_shift = PAGE_SHIFT;
+	sink->area.xdp_vsize = (size_t)nr << pool->chunk_shift;
+	sink->area.xdp_shift = pool->chunk_shift;
 	sink->dev = dev;
 	sink->pool = pool;
 	sink->fq = pool->fq;
@@ -502,10 +529,12 @@ static struct xsk_sink *xsk_sink_create(struct xsk_buff_pool *pool,
 	init_llist_head(&sink->handed);
 	refcount_set(&sink->refs, 1);
 
-	/* Chunks are pages, see XDP_UMEM_DRV_LAYOUT */
 	for (i = 0; i < nr; i++) {
 		niov = &sink->area.niovs[i];
-		dma = pool->dma_pages[i] & ~XSK_NEXT_PG_CONTIG_MASK;
+		if (!xsk_sink_chunk_dma(pool, i, &dma)) {
+			xsk_sink_free(sink);
+			return ERR_PTR(-EINVAL);
+		}
 		net_iov_init(niov, &sink->area, NET_IOV_XSK);
 		if (net_mp_niov_set_dma_addr(niov, dma)) {
 			xsk_sink_free(sink);
@@ -590,6 +619,10 @@ int xsk_sink_bind(struct xsk_buff_pool *pool, struct net_device *dev,
 		   (!(flags & XDP_USE_SG) || dev->xsk_sink_tx > 1);
 	pool->xdp_zc_max_segs = flags & XDP_USE_SG && sink->tx ?
 				dev->xsk_sink_tx : 1;
+
+	/* Chunks larger than a page back device pages of their size */
+	if (pool->chunk_size > PAGE_SIZE)
+		p.rx_page_size = pool->chunk_size;
 
 	/* Until the first refill of the NAPI: the queue may need FILL to
 	 * start. Set before the NAPI runs, which owns the flags after that.
@@ -809,9 +842,10 @@ static noinline int xsk_sink_rcv(struct xsk_sink *sink, struct xdp_sock *xs,
 {
 	struct net_iov *niov, *hniov = NULL, *empty = NULL;
 	u32 i, n, len, hlen, nr_frags = 0, headroom;
+	unsigned int shift = sink->area.xdp_shift;
+	u64 addr, off, size = BIT_ULL(shift);
 	struct skb_shared_info *sinfo;
 	const skb_frag_t *frag;
-	u64 addr, off;
 	u32 metalen = 0;
 	netmem_ref netmem;
 
@@ -821,19 +855,19 @@ static noinline int xsk_sink_rcv(struct xsk_sink *sink, struct xdp_sock *xs,
 
 	/* The head sits in the UMEM mapping */
 	off = (u8 *)xdp->data - (u8 *)sink->area.xdp_vaddr;
-	if (off >= (u64)sink->area.num_niovs << PAGE_SHIFT)
+	if (off >= sink->area.xdp_vsize)
 		goto drop;
-	niov = &sink->area.niovs[off >> PAGE_SHIFT];
+	niov = &sink->area.niovs[off >> shift];
 	hlen = xdp->data_end - xdp->data;
 	if (!hlen) {
 		/* An empty linear part, as mlx5 builds for nonlinear RQs */
 		empty = niov;
 		headroom = 0;
 	} else {
-		if ((off & ~PAGE_MASK) + hlen > PAGE_SIZE)
+		if ((off & (size - 1)) + hlen > size)
 			goto drop;
 		hniov = niov;
-		headroom = min_t(u64, off & ~PAGE_MASK,
+		headroom = min_t(u64, off & (size - 1),
 				 xdp->data - xdp->data_hard_start);
 	}
 
@@ -866,7 +900,7 @@ static noinline int xsk_sink_rcv(struct xsk_sink *sink, struct xdp_sock *xs,
 		} else {
 			frag = &sinfo->frags[i - !!hlen];
 			niov = netmem_to_net_iov(skb_frag_netmem(frag));
-			addr = ((u64)(niov - sink->area.niovs) << PAGE_SHIFT) +
+			addr = ((u64)(niov - sink->area.niovs) << shift) +
 			       skb_frag_off(frag);
 			len = skb_frag_size(frag);
 		}
@@ -913,6 +947,7 @@ static __always_inline bool xsk_sink_rcv_one(struct xsk_sink *sink,
 					     struct xdp_sock *xs,
 					     struct xdp_buff *xdp)
 {
+	unsigned int shift = sink->area.xdp_shift;
 	struct net_iov *niov;
 	u64 addr;
 	u32 len;
@@ -920,12 +955,13 @@ static __always_inline bool xsk_sink_rcv_one(struct xsk_sink *sink,
 	if (xdp->data_meta < xdp->data || xdp_buff_has_frags(xdp))
 		return false;
 
+	/* One chunk holds the buffer: its first and last byte share an index */
 	addr = (u8 *)xdp->data - (u8 *)sink->area.xdp_vaddr;
 	len = xdp->data_end - xdp->data;
-	if (addr >= (u64)sink->area.num_niovs << PAGE_SHIFT || !len ||
-	    (addr & ~PAGE_MASK) + len > PAGE_SIZE)
+	if (addr >= sink->area.xdp_vsize || !len ||
+	    (addr ^ (addr + len - 1)) >> shift)
 		return false;
-	niov = &sink->area.niovs[addr >> PAGE_SHIFT];
+	niov = &sink->area.niovs[addr >> shift];
 
 	if (unlikely(!xskq_prod_nb_free(xs->rx, 1)))
 		return false;
