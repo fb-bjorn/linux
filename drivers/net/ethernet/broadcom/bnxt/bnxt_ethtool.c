@@ -876,6 +876,12 @@ static int bnxt_set_ringparam(struct net_device *dev,
 		return -EINVAL;
 	}
 
+	if (bnxt_xdp_only_grows(bp, ering->rx_pending, dev->mtu)) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "Cannot grow the RX ring while an XDP-only memory provider is installed");
+		return -EBUSY;
+	}
+
 	if (netif_running(dev))
 		bnxt_close_nic(bp, false, false);
 

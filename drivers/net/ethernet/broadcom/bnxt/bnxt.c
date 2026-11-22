@@ -962,27 +962,6 @@ static bool bnxt_separate_head_pool(struct bnxt_rx_ring_info *rxr)
 	return rxr->need_head_pool || rxr->rx_page_size < PAGE_SIZE;
 }
 
-static struct page *__bnxt_alloc_rx_page(struct bnxt *bp, dma_addr_t *mapping,
-					 struct bnxt_rx_ring_info *rxr,
-					 unsigned int *offset,
-					 gfp_t gfp)
-{
-	struct page *page;
-
-	if (rxr->rx_page_size < PAGE_SIZE) {
-		page = page_pool_dev_alloc_frag(rxr->page_pool, offset,
-						rxr->rx_page_size);
-	} else {
-		page = page_pool_dev_alloc_pages(rxr->page_pool);
-		*offset = 0;
-	}
-	if (!page)
-		return NULL;
-
-	*mapping = page_pool_get_dma_addr(page) + *offset;
-	return page;
-}
-
 static netmem_ref __bnxt_alloc_rx_netmem(struct bnxt *bp, dma_addr_t *mapping,
 					 struct bnxt_rx_ring_info *rxr,
 					 unsigned int *offset,
@@ -1029,15 +1008,17 @@ int bnxt_alloc_rx_data(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 
 	if (BNXT_RX_PAGE_MODE(bp)) {
 		unsigned int offset;
-		struct page *page =
-			__bnxt_alloc_rx_page(bp, &mapping, rxr, &offset, gfp);
+		netmem_ref netmem =
+			__bnxt_alloc_rx_netmem(bp, &mapping, rxr, &offset, gfp);
 
-		if (!page)
+		if (!netmem)
 			return -ENOMEM;
 
+		/* Same bits as the struct page for system pages */
 		mapping += bp->rx_dma_offset;
-		rx_buf->data = page;
-		rx_buf->data_ptr = page_address(page) + offset + bp->rx_offset;
+		rx_buf->data = (__force void *)netmem;
+		rx_buf->data_ptr = xdp_netmem_address(netmem) + offset +
+				   bp->rx_offset;
 		rx_buf->offset = offset;
 	} else {
 		u8 *data = __bnxt_alloc_rx_frag(bp, &mapping, rxr, gfp);
@@ -3606,7 +3587,8 @@ static void bnxt_free_one_rx_ring(struct bnxt *bp, struct bnxt_rx_ring_info *rxr
 
 		rx_buf->data = NULL;
 		if (BNXT_RX_PAGE_MODE(bp))
-			page_pool_recycle_direct(rxr->page_pool, data);
+			page_pool_recycle_direct_netmem(rxr->page_pool,
+							(__force netmem_ref)data);
 		else
 			page_pool_free_va(rxr->head_pool, data, true);
 	}
@@ -3977,7 +3959,8 @@ static int bnxt_alloc_rx_page_pool(struct bnxt *bp,
 	pp.dma_dir = bp->rx_dir;
 	pp.max_len = PAGE_SIZE << pp.order;
 	pp.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV |
-		   PP_FLAG_ALLOW_UNREADABLE_NETMEM;
+		   PP_FLAG_ALLOW_UNREADABLE_NETMEM |
+		   PP_FLAG_ALLOW_XDP_ONLY_NETMEM;
 	pp.queue_idx = rxr->bnapi->index;
 
 	pool = page_pool_create(&pp);
@@ -3985,7 +3968,9 @@ static int bnxt_alloc_rx_page_pool(struct bnxt *bp,
 		return PTR_ERR(pool);
 	rxr->page_pool = pool;
 
-	rxr->need_head_pool = page_pool_is_unreadable(pool);
+	/* Page mode takes its heads from the provider too */
+	rxr->need_head_pool = page_pool_is_unreadable(pool) &&
+			      !BNXT_RX_PAGE_MODE(bp);
 	rxr->need_head_pool |= !!pp.order;
 	if (bnxt_separate_head_pool(rxr)) {
 		pp.order = 0;
@@ -11911,7 +11896,9 @@ static int bnxt_tx_queue_start(struct bnxt *bp, int idx)
 		txr->kick_pending = 0;
 		txr->kick_txbd0 = NULL;
 start_tx:
-		WRITE_ONCE(txr->dev_state, 0);
+		/* A ring that faulted stays closed until the reset */
+		if (!bnapi->tx_fault)
+			WRITE_ONCE(txr->dev_state, 0);
 		synchronize_net();
 
 		if (bnapi->flags & BNXT_NAPI_FLAG_XDP)
@@ -15892,11 +15879,30 @@ static int bnxt_change_mac_addr(struct net_device *dev, void *p)
 	return rc;
 }
 
+/* An XDP-only provider refuses page pools larger than its chunks can
+ * fill, and a queue creates its page pools only after bnxt_close_nic():
+ * a failed open would leave the device closed. A larger RX ring or MTU
+ * may grow the page pools, so refuse both while such a provider is
+ * installed, whether the device is up or down.
+ */
+bool bnxt_xdp_only_grows(struct bnxt *bp, u32 rx_ring_size, int mtu)
+{
+	if (rx_ring_size <= bp->rx_ring_size && mtu <= bp->dev->mtu)
+		return false;
+
+	return dev_has_xdp_only_mp(bp->dev);
+}
+
 static int bnxt_change_mtu(struct net_device *dev, int new_mtu)
 {
 	struct bnxt *bp = netdev_priv(dev);
 
 	netdev_assert_locked(dev);
+
+	if (bnxt_xdp_only_grows(bp, bp->rx_ring_size, new_mtu)) {
+		netdev_warn(dev, "Cannot raise the MTU while an XDP-only memory provider is installed\n");
+		return -EBUSY;
+	}
 
 	if (netif_running(dev))
 		bnxt_close_nic(bp, true, false);
@@ -16676,6 +16682,73 @@ static void bnxt_copy_rx_ring(struct bnxt *bp,
 	dst->rx_agg_bmap = src->rx_agg_bmap;
 }
 
+static void bnxt_free_xdp_tx_frags(struct bnxt *bp,
+				   struct bnxt_tx_ring_info *txr,
+				   struct page_pool *pool)
+{
+	struct bnxt_sw_tx_bd *tx_buf, *frag;
+	u16 cons;
+	int j;
+
+	for (cons = txr->tx_cons; cons != txr->tx_prod; cons = NEXT_TX(cons)) {
+		tx_buf = &txr->tx_buf_ring[RING_TX(bp, cons)];
+		if (tx_buf->action != XDP_TX)
+			continue;
+
+		tx_buf->action = 0;
+		for (j = 0; j < tx_buf->nr_frags; j++) {
+			cons = NEXT_TX(cons);
+			frag = &txr->tx_buf_ring[RING_TX(bp, cons)];
+			page_pool_put_full_page(pool, frag->page, false);
+			frag->page = NULL;
+		}
+	}
+}
+
+/* XDP_TX holds buffers of the RX ring and its producer, which a queue
+ * restart replaces. bnxt_queue_stop() closes the XDP ring with the VNIC,
+ * before it frees the RX ring, so that XDP_TX and ndo_xdp_xmit() add
+ * nothing more and completions ring no RX doorbell: let the NAPI complete
+ * what the ring holds while it still runs. A ring that does not drain in
+ * time is handled as a TX fault: freed, so that the device lets go of the
+ * old buffers, with its late completions ignored, until a reset.
+ */
+static void bnxt_drain_xdp_tx(struct bnxt *bp, struct bnxt_napi *bnapi)
+{
+	struct bnxt_tx_ring_info *txr = bnapi->tx_ring[0];
+	int i;
+
+	/* A faulted ring completes nothing until the reset */
+	if (bnapi->tx_fault)
+		return;
+
+	/* ndo_xdp_xmit() may have queued frames without a doorbell, for a
+	 * flush that the closed ring then refused. The synchronize_net() in
+	 * bnxt_queue_stop() waited for their senders, so post them.
+	 */
+	wmb();
+	bnxt_db_write(bp, &txr->tx_db, READ_ONCE(txr->tx_prod));
+
+	for (i = 0; i < 1000; i++) {
+		if (READ_ONCE(txr->tx_cons) == READ_ONCE(txr->tx_prod))
+			return;
+		usleep_range(500, 1000);
+	}
+
+	netdev_warn_once(bp->dev, "XDP ring %d did not drain, resetting\n",
+			 bnapi->index);
+	bnapi->tx_fault = 1;
+	bnxt_hwrm_tx_ring_free(bp, txr, true);
+	/* The NAPI ignores completions once it sees the fault, and the
+	 * reset frees only the XDP_REDIRECT frames of an XDP ring, so give
+	 * the fragments of XDP_TX back to the page pool of the RX ring that
+	 * is going away
+	 */
+	synchronize_net();
+	bnxt_free_xdp_tx_frags(bp, txr, bnapi->rx_ring->page_pool);
+	bnxt_queue_sp_work(bp, BNXT_RESET_TASK_SP_EVENT);
+}
+
 /* Takes RX queue @idx off the VNICs, frees its firmware rings, disables
  * its NAPI and returns its buffers, as a stopped queue is. A start that
  * failed part way calls this too, so only what is there gets freed.
@@ -16694,6 +16767,10 @@ static void bnxt_queue_quiesce(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 		bnxt_set_vnic_mru_p5(bp, vnic, 0, idx);
 	}
 	bnxt_set_rss_ctx_vnic_mru(bp, 0, idx);
+	/* See bnxt_drain_xdp_tx() */
+	if (bnapi->flags & BNXT_NAPI_FLAG_XDP)
+		WRITE_ONCE(bnapi->tx_ring[0]->dev_state,
+			   BNXT_DEV_STATE_CLOSING);
 	/* Make sure NAPI sees that the VNIC is disabled */
 	synchronize_net();
 	cpr = &bnapi->cp_ring;
@@ -16701,6 +16778,8 @@ static void bnxt_queue_quiesce(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 	bnxt_hwrm_rx_ring_free(bp, rxr, false);
 	bnxt_hwrm_rx_agg_ring_free(bp, rxr, false);
 
+	if (bnapi->flags & BNXT_NAPI_FLAG_XDP)
+		bnxt_drain_xdp_tx(bp, bnapi);
 	if (bp->flags & BNXT_FLAG_SHARED_RINGS)
 		bnxt_tx_queue_stop(bp, idx);
 

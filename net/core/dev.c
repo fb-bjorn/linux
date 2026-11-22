@@ -10815,7 +10815,7 @@ static void dev_xdp_uninstall(struct net_device *dev)
 }
 
 /* A queue of @dev has an XDP-only memory provider */
-static bool dev_has_xdp_only_mp(const struct net_device *dev)
+bool dev_has_xdp_only_mp(const struct net_device *dev)
 {
 	const struct memory_provider_ops *ops;
 	unsigned int i;
@@ -10829,6 +10829,7 @@ static bool dev_has_xdp_only_mp(const struct net_device *dev)
 
 	return false;
 }
+EXPORT_SYMBOL_GPL(dev_has_xdp_only_mp);
 
 static int dev_xdp_attach(struct net_device *dev, struct netlink_ext_ack *extack,
 			  struct bpf_xdp_link *link, struct bpf_prog *new_prog,
