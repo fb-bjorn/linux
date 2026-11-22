@@ -41,6 +41,8 @@
 #include "xsk_sink.h"
 
 #define XSK_SINK_DMA_ATTR (DMA_ATTR_WEAK_ORDERING | DMA_ATTR_SKIP_CPU_SYNC)
+/* FILL entries to look ahead for prefetching their chunk */
+#define XSK_SINK_PREFETCH	4
 /* Chunks a refill tops up to with released ones */
 #define XSK_SINK_RESERVE	32
 
@@ -133,7 +135,7 @@ static u32 xsk_sink_take_fill(struct xsk_sink *sink, struct page_pool *pp)
 	struct xdp_umem_ring *ring;
 	struct page_pool *owner;
 	netmem_ref netmem;
-	u64 addr;
+	u64 addr, ahead;
 
 	lockdep_assert_held(&sink->lock);
 
@@ -147,6 +149,13 @@ static u32 xsk_sink_take_fill(struct xsk_sink *sink, struct page_pool *pp)
 	mask = fq->ring_mask;
 	cons = fq->cached_cons;
 	for (i = 0; i < entries; i++) {
+		/* Its net_iov is likely out of the cache */
+		if (i + XSK_SINK_PREFETCH < entries) {
+			ahead = ring->desc[(cons + i + XSK_SINK_PREFETCH) &
+					   mask] >> PAGE_SHIFT;
+			prefetchw(&niovs[min_t(u64, ahead, nr - 1)]);
+		}
+
 		addr = ring->desc[(cons + i) & mask];
 		niov = &niovs[array_index_nospec((u32)(addr >> PAGE_SHIFT),
 						 nr)];
