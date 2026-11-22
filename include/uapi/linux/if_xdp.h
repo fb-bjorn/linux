@@ -51,7 +51,9 @@
  * buffer does not give its chunk back. A chunk is userspace's again
  * once an RX descriptor carries XDP_RX_CHUNK_RETURNED for it, or,
  * without a descriptor, once the UMEM stops backing the queue. Needs
- * aligned page-sized chunks and no headroom.
+ * aligned chunks of a power of two pages and no headroom. A chunk
+ * larger than a page backs one device page of its size, and must be
+ * physically contiguous and aligned to its size, as in a huge page.
  */
 #define XDP_UMEM_EXPLICIT_RETURN	(1 << 4)
 

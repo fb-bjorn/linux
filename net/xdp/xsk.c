@@ -1029,8 +1029,11 @@ static int xsk_skb_metadata(struct sk_buff *skb, void *buffer,
 		csum_start = READ_ONCE(meta->request.csum_start);
 		csum_offset = READ_ONCE(meta->request.csum_offset);
 
-		if (unlikely(csum_start + csum_offset +
-			     sizeof(__sum16) > desc->len ||
+		/* skb_checksum_help() needs the field in the linear part,
+		 * unless the skb has none (IFF_TX_SKB_NO_LINEAR)
+		 */
+		if (unlikely(csum_start + csum_offset + sizeof(__sum16) >
+			     (skb_headlen(skb) ?: desc->len) ||
 			     hr + csum_start >= U16_MAX))
 			return -EINVAL;
 
@@ -1220,14 +1223,28 @@ static struct sk_buff *xsk_build_skb(struct xdp_sock *xs,
 		len = desc->len;
 
 		if (!skb) {
+			/* A chunk of explicit return may be larger than a page:
+			 * copy past the first page into page frags
+			 */
+			u32 linear = min_t(u32, len, PAGE_SIZE);
+
+			if (unlikely(DIV_ROUND_UP(len - linear, PAGE_SIZE) >
+				     MAX_SKB_FRAGS - xp_mb_desc(desc))) {
+				err = -EOVERFLOW;
+				goto free_err;
+			}
+
 			hr = max(NET_SKB_PAD, L1_CACHE_ALIGN(dev->needed_headroom));
 			tr = dev->needed_tailroom;
-			skb = sock_alloc_send_skb(&xs->sk, hr + len + tr, 1, &err);
+			skb = sock_alloc_send_pskb(&xs->sk, hr + linear + tr,
+						   len - linear, 1, &err, 0);
 			if (unlikely(!skb))
 				goto free_err;
 
 			skb_reserve(skb, hr);
-			skb_put(skb, len);
+			skb_put(skb, linear);
+			skb->data_len = len - linear;
+			skb->len = len;
 
 			err = skb_store_bits(skb, 0, buffer, len);
 			if (unlikely(err))
@@ -1241,8 +1258,9 @@ static struct sk_buff *xsk_build_skb(struct xdp_sock *xs,
 			}
 		} else {
 			int nr_frags = skb_shinfo(skb)->nr_frags;
+			struct page *pages[MAX_SKB_FRAGS];
 			struct xsk_addrs *xsk_addr;
-			struct page *page;
+			u32 i, n, copy;
 			u8 *vaddr;
 
 			xsk_addr = xsk_addrs_alloc(skb);
@@ -1253,23 +1271,36 @@ static struct sk_buff *xsk_build_skb(struct xdp_sock *xs,
 
 			xsk_addr->addrs[xsk_addr->num_descs] = desc->addr;
 
-			if (unlikely(nr_frags == (MAX_SKB_FRAGS - 1) && xp_mb_desc(desc))) {
+			/* A chunk of explicit return may be larger than a page:
+			 * copy into a page per frag, as skbs hold them
+			 */
+			n = DIV_ROUND_UP(len, PAGE_SIZE);
+			if (unlikely(nr_frags + n >
+				     MAX_SKB_FRAGS - xp_mb_desc(desc))) {
 				err = -EOVERFLOW;
 				goto free_err;
 			}
 
-			page = alloc_page(xs->sk.sk_allocation);
-			if (unlikely(!page)) {
-				err = -EAGAIN;
-				goto free_err;
+			for (i = 0; i < n; i++) {
+				pages[i] = alloc_page(xs->sk.sk_allocation);
+				if (unlikely(!pages[i])) {
+					while (i--)
+						__free_page(pages[i]);
+					err = -EAGAIN;
+					goto free_err;
+				}
 			}
 
-			vaddr = kmap_local_page(page);
-			memcpy(vaddr, buffer, len);
-			kunmap_local(vaddr);
+			for (i = 0; i < n; i++, buffer += copy, len -= copy) {
+				copy = min_t(u32, len, PAGE_SIZE);
+				vaddr = kmap_local_page(pages[i]);
+				memcpy(vaddr, buffer, copy);
+				kunmap_local(vaddr);
 
-			skb_add_rx_frag(skb, nr_frags, page, 0, len, PAGE_SIZE);
-			refcount_add(PAGE_SIZE, &xs->sk.sk_wmem_alloc);
+				skb_add_rx_frag(skb, nr_frags + i, pages[i], 0,
+						copy, PAGE_SIZE);
+				refcount_add(PAGE_SIZE, &xs->sk.sk_wmem_alloc);
+			}
 		}
 	}
 

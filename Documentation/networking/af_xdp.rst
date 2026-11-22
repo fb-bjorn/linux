@@ -420,7 +420,8 @@ This setsockopt registers a UMEM to a socket. This is the area that
 contain all the buffers that packet can reside in. The call takes a
 pointer to the beginning of this area and the size of it. Moreover, it
 also has parameter called chunk_size that is the size that the UMEM is
-divided into. It can only be 2K or 4K at the moment. If you have an
+divided into. It can only be 2K or 4K at the moment, or a power of two
+pages with explicit return, see below. If you have an
 UMEM area that is 128K and a chunk size of 2K, this means that you
 will be able to hold a maximum of 128K / 2K = 64 packets in your UMEM
 area and that your largest packet size can be 2K.
@@ -430,8 +431,8 @@ the UMEM. If you set this to N bytes, it means that the packet will
 start N bytes into the buffer leaving the first N bytes for the
 application to use. The final option is the flags field, but it will
 be dealt with in separate sections for each UMEM flag. With the
-XDP_UMEM_EXPLICIT_RETURN flag, chunks are pages that the device fills in
-its own layout, see the "Explicit Chunk Return" section.
+XDP_UMEM_EXPLICIT_RETURN flag, chunks are one or more pages that the device
+fills in its own layout, see the "Explicit Chunk Return" section.
 
 SO_BINDTODEVICE setsockopt
 --------------------------
@@ -788,12 +789,16 @@ queue.
 Setting up
 ----------
 
-* Register the UMEM with XDP_UMEM_EXPLICIT_RETURN, aligned chunks of
-  PAGE_SIZE, and no headroom. The UMEM must hold more chunks than each
-  page pool of the queue and its cache can hold, or the bind fails
-  with ENOSPC. The driver sizes its page pools from the ring size and
-  the MTU. While the device is down, a driver may refuse a larger RX
-  ring or MTU with EBUSY.
+* Register the UMEM with XDP_UMEM_EXPLICIT_RETURN, aligned chunks of a
+  power of two pages, and no headroom. A chunk larger than a page backs
+  one device page of its size: it must be physically contiguous, as in
+  a huge page, and naturally aligned for DMA, and the driver must take
+  RX pages of that size, or the bind fails. Larger chunks hold more
+  packets each, so the kernel hands back fewer of them. The UMEM must
+  hold more chunks than each page pool of the queue and its cache can
+  hold, or the bind fails with ENOSPC. The driver sizes its page pools
+  from the ring size and the MTU. While the device is down, a driver
+  may refuse a larger RX ring or MTU with EBUSY.
 
 * Before the bind, attach a native XDP program to the device itself
   through netlink, or the bind fails with ENOENT. A program attached

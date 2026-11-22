@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 /* AF_XDP RX with explicit return
  *
- * Userspace hands page-sized UMEM chunks to the kernel through the FILL
- * ring, and only XDP_RX_CHUNK_RETURNED gives them back. Each chunk
- * becomes a net_iov of a page pool memory provider, and the device splits it
- * as it splits pages: a chunk may hold several RX buffers, and a packet may
- * span chunks. Each buffer of a packet that XDP redirects to the socket
- * becomes one RX descriptor, at the address the device chose.
+ * Userspace hands UMEM chunks of a power of two pages to the kernel
+ * through the FILL ring, and only XDP_RX_CHUNK_RETURNED gives them back.
+ * Each chunk becomes a net_iov of a page pool memory provider, a page of the
+ * pool's order, and the device splits it as it splits pages: a chunk may hold
+ * several RX buffers, and a packet may span chunks. Each buffer of a packet
+ * that XDP redirects to the socket becomes one RX descriptor, at the address
+ * the device chose.
  *
  * The socket drops the page pool references of the buffers it takes, those
  * of a run of buffers of one chunk together, once a buffer of another chunk
@@ -129,11 +130,17 @@ static void xsk_mp_put(struct xsk_mp *mp)
 static int xsk_mp_init(struct page_pool *pp)
 {
 	struct xsk_mp *mp = pp->mp_priv;
+	unsigned int shift;
 
-	/* Each net_iov is one chunk, mapped for one device */
-	if (pp->p.order)
-		return -E2BIG;
-	if (pp->p.dev != mp->dev || pp->p.offset + pp->p.max_len > PAGE_SIZE)
+	shift = mp->xa.shift;
+
+	/* Each net_iov is one chunk, a page of the pool's order, mapped for
+	 * one device
+	 */
+	if (pp->p.order + PAGE_SHIFT != shift)
+		return -EINVAL;
+	if (pp->p.dev != mp->dev ||
+	    pp->p.offset + pp->p.max_len > BIT(shift))
 		return -EINVAL;
 	/* A chunk that its page pool takes back from FILL keeps the page
 	 * pool info, see xsk_mp_take_fill(), and would miss the callback
@@ -170,6 +177,7 @@ static u32 xsk_mp_take_fill(struct xsk_mp *mp, struct page_pool *pp,
 {
 	struct net_iov *niov, *niovs = mp->xa.area.niovs;
 	u32 i, entries, cons, mask, nr, n = 0, held = 0;
+	unsigned int shift = mp->xa.shift;
 	struct xdp_umem_ring *ring;
 	netmem_ref netmem;
 	bool in_kernel;
@@ -186,13 +194,12 @@ static u32 xsk_mp_take_fill(struct xsk_mp *mp, struct page_pool *pp,
 	cons = fq->cached_cons;
 	for (i = 0; i < entries; i++) {
 		addr = ring->desc[(cons + i) & mask];
-		niov = &niovs[array_index_nospec((u32)(addr >> PAGE_SHIFT),
-						 nr)];
+		niov = &niovs[array_index_nospec((u32)(addr >> shift), nr)];
 		/* A chunk on FILL twice would be in two places at once. This
 		 * pairs with the release that gave it to userspace.
 		 */
 		in_kernel = smp_load_acquire(&niov->mp_state) != XSK_MP_USER;
-		if (unlikely(addr >= (u64)nr << PAGE_SHIFT || in_kernel)) {
+		if (unlikely(addr >= (u64)nr << shift || in_kernel)) {
 			fq->invalid_descs++;
 			continue;
 		}
@@ -282,7 +289,8 @@ static void xsk_mp_return(struct xsk_mp *mp, struct xdp_sock *xs,
 	mp->owed--;
 	/* Pairs with xsk_mp_take_fill() */
 	smp_store_release(&niov->mp_state, XSK_MP_USER);
-	__xskq_prod_reserve_desc(xs->rx, (u64)net_iov_idx(niov) << PAGE_SHIFT,
+	__xskq_prod_reserve_desc(xs->rx,
+				 (u64)net_iov_idx(niov) << mp->xa.shift,
 				 0, XDP_RX_CHUNK_RETURNED);
 }
 
@@ -296,9 +304,11 @@ static void xsk_mp_publish(struct xsk_mp *mp, struct xdp_sock *xs)
 
 /* Drops the references of the buffers the socket took from one chunk. Only
  * the owner of the queue changes the count of a chunk that delivers to the
- * socket, so this needs no atomic.
+ * socket, so this needs no atomic. Inlined into the run ends, each per
+ * packet.
  */
-static void xsk_mp_drop_pend(struct xsk_mp *mp, struct xdp_sock *xs)
+static __always_inline void xsk_mp_drop_pend(struct xsk_mp *mp,
+					     struct xdp_sock *xs)
 {
 	struct net_iov *niov = mp->pend;
 	struct xdp_rxtx_ring *ring;
@@ -527,6 +537,18 @@ struct xsk_mp_area *xsk_mp_pp_area(const struct page_pool *pp)
 	return &mp->xa;
 }
 
+/* DMA address of chunk @idx, if it is aligned for DMA as a page of its
+ * size is. xp_dma_map_chunks() maps each chunk in one piece.
+ */
+static bool xsk_mp_chunk_dma(struct xsk_buff_pool *pool, u32 idx,
+			     dma_addr_t *dma)
+{
+	u32 n = pool->chunk_size >> PAGE_SHIFT;
+
+	*dma = pool->dma_pages[(u64)idx * n] & ~XSK_NEXT_PG_CONTIG_MASK;
+	return !(*dma & (pool->chunk_size - 1));
+}
+
 static struct xsk_mp *xsk_mp_create(struct xsk_buff_pool *pool,
 				    struct device *dev)
 {
@@ -547,10 +569,10 @@ static struct xsk_mp *xsk_mp_create(struct xsk_buff_pool *pool,
 	}
 
 	mp->xa.area.num_niovs = nr;
-	/* Chunks are pages, see XDP_UMEM_EXPLICIT_RETURN */
+	/* One mapping of the whole UMEM: each chunk is contiguous in it */
 	mp->xa.vaddr = pool->addrs;
-	mp->xa.vsize = (size_t)nr << PAGE_SHIFT;
-	mp->xa.shift = PAGE_SHIFT;
+	mp->xa.vsize = (size_t)nr << pool->chunk_shift;
+	mp->xa.shift = pool->chunk_shift;
 	/* XDP runs on the queue only while the pool is bound, see
 	 * xsk_mp_unbind()
 	 */
@@ -561,10 +583,12 @@ static struct xsk_mp *xsk_mp_create(struct xsk_buff_pool *pool,
 	init_llist_head(&mp->released);
 	refcount_set(&mp->refs, 1);
 
-	/* Chunks are pages, see XDP_UMEM_EXPLICIT_RETURN */
 	for (i = 0; i < nr; i++) {
 		niov = &mp->xa.area.niovs[i];
-		dma = pool->dma_pages[i] & ~XSK_NEXT_PG_CONTIG_MASK;
+		if (!xsk_mp_chunk_dma(pool, i, &dma)) {
+			xsk_mp_free(mp);
+			return ERR_PTR(-EINVAL);
+		}
 		net_iov_init(niov, &mp->xa.area, NET_IOV_XSK);
 		if (net_mp_niov_set_dma_addr(niov, dma)) {
 			xsk_mp_free(mp);
@@ -640,8 +664,7 @@ int xsk_mp_bind(struct xsk_buff_pool *pool, struct net_device *dev,
 	if (!dev_xdp_drv_prog_held(dev))
 		return -ENOENT;
 
-	err = xp_dma_map(pool, dma_dev, XSK_MP_DMA_ATTR, pool->umem->pgs,
-			 pool->umem->npgs);
+	err = xp_dma_map_chunks(pool, dma_dev, XSK_MP_DMA_ATTR);
 	if (err)
 		return err;
 	/* A shared UMEM keeps the map of its first device, as devmem refuses */
@@ -655,6 +678,10 @@ int xsk_mp_bind(struct xsk_buff_pool *pool, struct net_device *dev,
 		xp_dma_unmap(pool, XSK_MP_DMA_ATTR);
 		return PTR_ERR(mp);
 	}
+
+	/* Chunks larger than a page back device pages of their size */
+	if (pool->chunk_size > PAGE_SIZE)
+		p.rx_page_size = pool->chunk_size;
 
 	/* Until the first refill of the NAPI: the queue may need FILL to
 	 * start. Set before the NAPI runs, which owns the flags after that.
@@ -782,14 +809,16 @@ static int xsk_mp_rcv(struct xsk_mp *mp, struct xdp_sock *xs,
 		      struct xdp_buff *xdp)
 {
 	u32 i, n, k, len, hlen, nr_frags = 0, headroom;
+	unsigned int shift = mp->xa.shift;
 	struct skb_shared_info *sinfo;
 	struct net_iov *niov, *hniov;
 	const skb_frag_t *frag;
+	u64 addr, off, size;
 	netmem_ref netmem;
 	u32 metalen = 0;
 	bool head_desc;
-	u64 addr, off;
 
+	size = BIT_ULL(shift);
 	sinfo = xdp_get_shared_info_from_buff(xdp);
 	if (xdp_buff_has_frags(xdp))
 		nr_frags = sinfo->nr_frags;
@@ -798,13 +827,13 @@ static int xsk_mp_rcv(struct xsk_mp *mp, struct xdp_sock *xs,
 	 * puts every byte in fragments.
 	 */
 	off = (u8 *)xdp->data - (u8 *)mp->xa.vaddr;
-	if (off >= (u64)mp->xa.area.num_niovs << PAGE_SHIFT)
+	if (off >= mp->xa.vsize)
 		goto drop;
-	hniov = &mp->xa.area.niovs[off >> PAGE_SHIFT];
+	hniov = &mp->xa.area.niovs[off >> shift];
 	hlen = xdp->data_end - xdp->data;
-	if ((off & ~PAGE_MASK) + hlen > PAGE_SIZE)
+	if ((off & (size - 1)) + hlen > size)
 		goto drop;
-	headroom = min_t(u64, off & ~PAGE_MASK,
+	headroom = min_t(u64, off & (size - 1),
 			 xdp->data - xdp->data_hard_start);
 
 	if (!hlen && !nr_frags)
@@ -851,7 +880,7 @@ static int xsk_mp_rcv(struct xsk_mp *mp, struct xdp_sock *xs,
 		} else {
 			frag = &sinfo->frags[i - head_desc];
 			niov = netmem_to_net_iov(skb_frag_netmem(frag));
-			addr = ((u64)(niov - mp->xa.area.niovs) << PAGE_SHIFT) +
+			addr = ((u64)(niov - mp->xa.area.niovs) << shift) +
 			       skb_frag_off(frag);
 			len = skb_frag_size(frag);
 		}
