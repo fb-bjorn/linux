@@ -2147,6 +2147,8 @@ enum netdev_reg_state {
  *			transmits for an AF_XDP socket that receives in the
  *			explicit return, see xsk_mp_tx_pool(); 0 if
  *			it does not
+ *	@xsk_mp_tx_len:	Longest TX descriptor that such a NAPI takes, 0 for
+ *			any; a longer one is invalid
  *
  *	@dev_addr_shadow:	Copy of @dev_addr to catch direct writes.
  *	@linkwatch_dev_tracker:	refcount tracker used by linkwatch.
@@ -2430,6 +2432,7 @@ struct net_device {
 #define GRO_MAX_SIZE		(8 * 65535u)
 	unsigned int		xdp_zc_max_segs;
 	u8			xsk_mp_tx;
+	u16			xsk_mp_tx_len;
 	struct netdev_queue __rcu *ingress_queue;
 #ifdef CONFIG_NETFILTER_INGRESS
 	struct nf_hook_entries __rcu *nf_hooks_ingress;

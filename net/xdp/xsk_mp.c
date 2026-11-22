@@ -733,6 +733,7 @@ int xsk_mp_bind(struct xsk_buff_pool *pool, struct net_device *dev,
 	/* Zero-copy TX if the driver takes every packet the socket may send;
 	 * longer chains complete as invalid descriptors. TX metadata needs
 	 * the driver's metadata ops, and a software checksum the copy mode.
+	 * A descriptor longer than the device takes is invalid.
 	 */
 	mp->tx = dev->xsk_mp_tx &&
 		   (!(flags & XDP_USE_SG) || dev->xsk_mp_tx > 1) &&
@@ -740,6 +741,8 @@ int xsk_mp_bind(struct xsk_buff_pool *pool, struct net_device *dev,
 		   !pool->tx_sw_csum;
 	pool->xdp_zc_max_segs = flags & XDP_USE_SG && mp->tx ?
 				dev->xsk_mp_tx : 1;
+	if (mp->tx && dev->xsk_mp_tx_len)
+		pool->tx_max_len = dev->xsk_mp_tx_len;
 
 	/* Chunks larger than a page back device pages of their size */
 	if (pool->chunk_size > PAGE_SIZE)

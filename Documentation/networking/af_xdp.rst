@@ -973,7 +973,10 @@ the driver handles the metadata, and a UMEM with XDP_UMEM_TX_SW_CSUM
 never. Every socket transmits in copy mode otherwise. XDP_OPTIONS
 tells which. Either way, TX descriptors
 may point anywhere in a chunk, XDP_PKT_CONTD chains them across
-chunks, and each completes on the COMPLETION ring.
+chunks, and each completes on the COMPLETION ring. In zero copy, a TX
+descriptor longer than the device takes, 64K - 1 bytes on fbnic and
+bnxt, is invalid. No frame of that length fits the MTU of these
+devices.
 
 With XDP_USE_NEED_WAKEUP and zero copy, the kernel asks for a TX
 wakeup only while no TX descriptor is in flight: completions run the

@@ -162,7 +162,10 @@ static inline bool xp_aligned_validate_desc(struct xsk_buff_pool *pool,
 	u64 len = desc->len;
 	u64 addr, offset;
 
-	if (!len)
+	/* Empty, or longer than the device takes: the subtraction wraps for
+	 * an empty one
+	 */
+	if (desc->len - 1 >= pool->tx_max_len)
 		return false;
 
 	/* Can overflow if desc->addr < pool->tx_metadata_len */

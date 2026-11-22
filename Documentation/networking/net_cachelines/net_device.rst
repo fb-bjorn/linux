@@ -176,6 +176,7 @@ struct udp_tunnel_nic_info*         udp_tunnel_nic_info
 struct udp_tunnel_nic*              udp_tunnel_nic
 unsigned_int                        xdp_zc_max_segs
 u8                                  xsk_mp_tx
+u16                                 xsk_mp_tx_len
 struct bpf_xdp_entity               xdp_state[3]
 u8                                  dev_addr_shadow[32]
 netdevice_tracker                   linkwatch_dev_tracker
