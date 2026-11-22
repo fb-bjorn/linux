@@ -135,6 +135,7 @@ int __xsk_map_redirect(struct xdp_sock *xs, struct xdp_buff *xdp);
 void __xsk_map_flush(struct list_head *flush_list);
 int xsk_mp_redirect(struct xdp_buff *xdp, enum bpf_map_type map_type,
 		    void *fwd);
+int xsk_mp_kfunc_redirect(struct xdp_buff *xdp, u64 flags);
 INDIRECT_CALLABLE_DECLARE(void xsk_destruct_skb(struct sk_buff *));
 
 /**
@@ -195,6 +196,11 @@ static inline int xsk_mp_redirect(struct xdp_buff *xdp,
 				  enum bpf_map_type map_type, void *fwd)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline int xsk_mp_kfunc_redirect(struct xdp_buff *xdp, u64 flags)
+{
+	return flags & XDP_TX;
 }
 
 static inline int __xsk_map_redirect(struct xdp_sock *xs, struct xdp_buff *xdp)
