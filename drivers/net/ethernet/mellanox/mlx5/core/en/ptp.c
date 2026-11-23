@@ -714,7 +714,7 @@ static int mlx5e_init_ptp_rq(struct mlx5e_ptp *c, struct mlx5e_params *params,
 	rq->stats        = &c->priv->ptp_stats.rq;
 	rq->ix           = MLX5E_PTP_CHANNEL_IX;
 	rq->ptp_cyc2time = mlx5_rq_ts_translator(mdev);
-	err = mlx5e_rq_set_handlers(rq, params, false);
+	err = mlx5e_rq_set_handlers(rq, params, NULL);
 	if (err)
 		return err;
 
