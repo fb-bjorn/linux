@@ -2152,9 +2152,13 @@ vlan_err:
  * -EBUSY  - completion ring does not have all the agg buffers yet
  * -ENOMEM - packet aborted due to out of memory
  * -EIO    - packet aborted due to hw error indicated in BD
+ *
+ * Inline in the completion loop of __bnxt_poll_work(). The rare other
+ * callers use bnxt_rx_pkt().
  */
-static int bnxt_rx_pkt(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
-		       u32 *raw_cons, u8 *event)
+static __always_inline int __bnxt_rx_pkt(struct bnxt *bp,
+					 struct bnxt_cp_ring_info *cpr,
+					 u32 *raw_cons, u8 *event)
 {
 	struct bnxt_napi *bnapi = cpr->bnapi;
 	struct bnxt_rx_ring_info *rxr = bnapi->rx_ring;
@@ -2438,6 +2442,12 @@ oom_next_rx:
 	cpr->sw_stats->rx.rx_oom_discards += 1;
 	rc = -ENOMEM;
 	goto next_rx;
+}
+
+static noinline int bnxt_rx_pkt(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
+				u32 *raw_cons, u8 *event)
+{
+	return __bnxt_rx_pkt(bp, cpr, raw_cons, event);
 }
 
 /* In netpoll mode, if we are using a combined completion ring, we need to
@@ -3130,7 +3140,7 @@ static int __bnxt_poll_work(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
 		} else if (cmp_type >= CMP_TYPE_RX_L2_CMP &&
 			   cmp_type <= CMP_TYPE_RX_L2_TPA_START_V3_CMP) {
 			if (likely(budget))
-				rc = bnxt_rx_pkt(bp, cpr, &raw_cons, &event);
+				rc = __bnxt_rx_pkt(bp, cpr, &raw_cons, &event);
 			else
 				rc = bnxt_force_rx_discard(bp, cpr, &raw_cons,
 							   &event);
