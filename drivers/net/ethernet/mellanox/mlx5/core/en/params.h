@@ -15,6 +15,8 @@ struct mlx5e_xsk_param {
 struct mlx5e_rq_opt_param {
 	struct mlx5e_xsk_param *xsk;
 	struct netdev_queue_config *qcfg;
+	/* An XDP-only memory provider backs the regular RQ */
+	bool xdp_only;
 };
 
 struct mlx5e_cq_param {

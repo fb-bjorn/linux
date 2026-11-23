@@ -699,7 +699,8 @@ static void mlx5e_free_mpwqe_rq_drop_page(struct mlx5e_rq *rq)
 }
 
 static int mlx5e_init_rxq_rq(struct mlx5e_channel *c, struct mlx5e_params *params,
-			     u32 xdp_frag_size, struct mlx5e_rq *rq)
+			     struct mlx5e_rq_opt_param *rqo, u32 xdp_frag_size,
+			     struct mlx5e_rq *rq)
 {
 	struct mlx5_core_dev *mdev = c->mdev;
 	int err;
@@ -719,7 +720,7 @@ static int mlx5e_init_rxq_rq(struct mlx5e_channel *c, struct mlx5e_params *param
 	rq->xdpsq        = &c->rq_xdpsq;
 	rq->stats        = &c->priv->channel_stats[c->ix]->rq;
 	rq->ptp_cyc2time = mlx5_rq_ts_translator(mdev);
-	err = mlx5e_rq_set_handlers(rq, params, NULL);
+	err = mlx5e_rq_set_handlers(rq, params, rqo);
 	if (err)
 		return err;
 
@@ -2577,7 +2578,8 @@ static int mlx5e_open_rxq_rq(struct mlx5e_channel *c,
 	u16 q_counter = c->priv->q_counter[c->sd_ix];
 	int err;
 
-	err = mlx5e_init_rxq_rq(c, params, rq_param->xdp_frag_size, &c->rq);
+	err = mlx5e_init_rxq_rq(c, params, rqo, rq_param->xdp_frag_size,
+				&c->rq);
 	if (err)
 		return err;
 
@@ -2869,6 +2871,11 @@ static int mlx5e_open_channel(struct mlx5e_priv *priv, int ix,
 		goto err_free;
 	}
 
+	/* The page pool of the RQ takes an XDP-only provider only with a
+	 * program
+	 */
+	cparam->rq_opt.xdp_only = params->xdp_prog &&
+				  netif_rxq_has_xdp_only_mp(netdev, ix);
 	err = mlx5e_build_channel_param(mdev, params, qcfg, cparam);
 	if (err)
 		goto err_free;
