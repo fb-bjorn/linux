@@ -118,24 +118,25 @@ struct xdp_buff {
 	struct xdp_rxq_info *rxq;
 	struct xdp_txq_info *txq;
 
-	union {
-		struct {
-			/* frame size to deduce data_hard_end/tailroom */
-			u32 frame_sz;
-			/* supported values defined in xdp_buff_flags */
-			u32 flags;
-		};
-
-#ifdef __LITTLE_ENDIAN
-		/* Used to micro-optimize xdp_init_buff(), don't use directly */
-		u64 frame_sz_flags_init;
-#endif
-	};
+	/* frame size to deduce data_hard_end/tailroom */
+	u32 frame_sz;
+	/* supported values defined in xdp_buff_flags */
+	u32 flags;
 };
 
 static __always_inline void xdp_reinit_buff(struct xdp_buff *xdp)
 {
 	xdp->flags = 0;
+}
+
+/* Readers load the flags as a whole. Compilers turn |= and &= of a constant
+ * into a byte-wide read-modify-write, which leaves such a load two stores to
+ * merge, and the CPU cannot forward it: update the flags as a whole too.
+ */
+static __always_inline void xdp_buff_flags_set(struct xdp_buff *xdp, u32 set,
+					       u32 clear)
+{
+	WRITE_ONCE(xdp->flags, (xdp->flags & ~clear) | set);
 }
 
 static __always_inline bool xdp_buff_has_frags(const struct xdp_buff *xdp)
@@ -145,22 +146,22 @@ static __always_inline bool xdp_buff_has_frags(const struct xdp_buff *xdp)
 
 static __always_inline void xdp_buff_set_frags_flag(struct xdp_buff *xdp)
 {
-	xdp->flags |= XDP_FLAGS_HAS_FRAGS;
+	xdp_buff_flags_set(xdp, XDP_FLAGS_HAS_FRAGS, 0);
 }
 
 static __always_inline void xdp_buff_clear_frags_flag(struct xdp_buff *xdp)
 {
-	xdp->flags &= ~XDP_FLAGS_HAS_FRAGS;
+	xdp_buff_flags_set(xdp, 0, XDP_FLAGS_HAS_FRAGS);
 }
 
 static __always_inline void xdp_buff_set_frag_pfmemalloc(struct xdp_buff *xdp)
 {
-	xdp->flags |= XDP_FLAGS_FRAGS_PF_MEMALLOC;
+	xdp_buff_flags_set(xdp, XDP_FLAGS_FRAGS_PF_MEMALLOC, 0);
 }
 
 static __always_inline void xdp_buff_set_frag_unreadable(struct xdp_buff *xdp)
 {
-	xdp->flags |= XDP_FLAGS_FRAGS_UNREADABLE;
+	xdp_buff_flags_set(xdp, XDP_FLAGS_FRAGS_UNREADABLE, 0);
 }
 
 static __always_inline bool xdp_buff_is_xdp_only(const struct xdp_buff *xdp)
@@ -178,25 +179,18 @@ static __always_inline u32 xdp_buff_get_skb_flags(const struct xdp_buff *xdp)
 
 static __always_inline void xdp_buff_clear_frag_pfmemalloc(struct xdp_buff *xdp)
 {
-	xdp->flags &= ~XDP_FLAGS_FRAGS_PF_MEMALLOC;
+	xdp_buff_flags_set(xdp, 0, XDP_FLAGS_FRAGS_PF_MEMALLOC);
 }
 
 static __always_inline void
 xdp_init_buff(struct xdp_buff *xdp, u32 frame_sz, struct xdp_rxq_info *rxq)
 {
 	xdp->rxq = rxq;
-
-#ifdef __LITTLE_ENDIAN
-	/*
-	 * Force the compilers to initialize ::flags and assign ::frame_sz with
-	 * one write on 64-bit LE architectures as they're often unable to do
-	 * it themselves.
+	/* Two stores: a later load of the flags alone forwards from one of
+	 * them, not from part of a wider store
 	 */
-	xdp->frame_sz_flags_init = frame_sz;
-#else
 	xdp->frame_sz = frame_sz;
-	xdp->flags = 0;
-#endif
+	WRITE_ONCE(xdp->flags, 0);
 }
 
 /* Drivers take the address of a head buffer with xdp_netmem_address(),
@@ -405,7 +399,7 @@ static inline bool xdp_buff_add_frag(struct xdp_buff *xdp, netmem_ref netmem,
 		xdp_buff_set_frag_unreadable(xdp);
 		/* XDP-only memory may only go to the socket of its queue */
 		if (netmem_to_net_iov(netmem)->type == NET_IOV_XSK)
-			xdp->flags |= XDP_FLAGS_MP_XDP_ONLY;
+			xdp_buff_flags_set(xdp, XDP_FLAGS_MP_XDP_ONLY, 0);
 	}
 
 	return true;
