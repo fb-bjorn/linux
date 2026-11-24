@@ -77,18 +77,13 @@ enum {
 	XSK_MP_KERNEL,
 };
 
+/* The first cache lines hold what the queue NAPI uses for every packet.
+ * @pend, @pend_nr, @owed, @flush, @ret_pp, @ret_nr and @fq belong to the
+ * owner of the queue, see the top of this file. Setup and teardown publish
+ * @xs.
+ */
 struct xsk_mp {
 	struct xsk_mp_area xa;
-	struct device *dev;
-	struct xsk_buff_pool *pool;
-	/* NULL once no queue uses the provider */
-	struct netdev_rx_queue *rxq;
-	refcount_t refs;
-	/* NULL once no queue refills from the provider. This and the fields
-	 * up to @owed belong to the owner of the queue, see the top of this
-	 * file.
-	 */
-	struct xsk_queue *fq;
 	/* Chunk of the last buffers the socket took in this NAPI poll, and
 	 * their number. Their references are dropped together, see
 	 * xsk_mp_drop_pend(). Set only from the socket taking a buffer until
@@ -96,17 +91,27 @@ struct xsk_mp {
 	 */
 	struct net_iov *pend;
 	u32 pend_nr;
+	/* Chunks marked mp_hand_off, whose returns the RX ring keeps room
+	 * for, see xsk_mp_rcv()
+	 */
+	u32 owed;
+	/* The socket is on the flush list of this NAPI poll */
+	u8 flush;
+	/* The receiving socket, see xsk_mp_add_sock() */
+	struct xdp_sock *xs;
 	/* Page pool of the chunks that went back to userspace and still count
 	 * against it, and their number, see xsk_mp_returned()
 	 */
 	struct page_pool *ret_pp;
 	u32 ret_nr;
-	/* Chunks marked mp_hand_off, whose returns the RX ring keeps room
-	 * for, see xsk_mp_rcv()
-	 */
-	u32 owed;
-	/* The receiving socket, see xsk_mp_add_sock() */
-	struct xdp_sock *xs;
+
+	struct device *dev ____cacheline_aligned_in_smp;
+	struct xsk_buff_pool *pool;
+	/* NULL once no queue uses the provider */
+	struct netdev_rx_queue *rxq;
+	refcount_t refs;
+	/* NULL once no queue refills from the provider */
+	struct xsk_queue *fq;
 	/* A socket received on the queue, so no other may */
 	u8 rx_taken;
 	/* One node per chunk: chunks that page pools released, from any
@@ -483,12 +488,12 @@ static bool xsk_mp_hand_off(struct page_pool *pp, netmem_ref netmem)
 	 * as when the driver reposts buffers, shows the descriptor at once,
 	 * and so does an owner outside the NAPI, which runs only while the
 	 * NAPI cannot. Only the NAPI of the queue puts the socket on its
-	 * flush list.
+	 * flush list, see &xsk_mp.flush.
 	 */
 	pending = mp->pend;
 	xsk_mp_drop_pend(mp, xs);
 	xsk_mp_return(mp, xs, niov);
-	if (!pending && !xs->flush_node.prev)
+	if (!pending && !mp->flush)
 		xsk_mp_publish(mp, xs);
 	rcu_read_unlock();
 	return true;
@@ -997,6 +1002,8 @@ drop:
  */
 void xsk_mp_flush(struct xsk_mp *mp, struct xdp_sock *xs)
 {
+	/* __xsk_map_flush() takes the socket off the flush list */
+	mp->flush = 0;
 	xsk_mp_drop_pend(mp, xs);
 	xsk_mp_flush_returned(mp);
 }
@@ -1095,7 +1102,10 @@ int xsk_mp_redirect(struct xdp_buff *xdp)
 			return err;
 	}
 
-	if (!xs->flush_node.prev)
+	/* Tracked in the provider, which is hot, rather than in the socket */
+	if (!mp->flush) {
+		mp->flush = 1;
 		list_add(&xs->flush_node, bpf_net_ctx_get_xskmap_flush_list());
+	}
 	return 0;
 }
