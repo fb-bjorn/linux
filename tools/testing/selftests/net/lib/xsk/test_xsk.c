@@ -31,6 +31,8 @@
 #define PKT_HDR_SIZE			(sizeof(struct ethhdr) + 2)
 #define POLL_TMOUT			1000
 #define THREAD_TMOUT			3
+/* Seconds a receive loop may run, however it progresses */
+#define RECEIVE_TMOUT			60
 #define UMEM_HEADROOM_TEST_SIZE		128
 #define XSK_DESC__INVALID_OPTION	(0xffff)
 #define XSK_UMEM__INVALID_FRAME_SIZE	(MAX_ETH_JUMBO_SIZE + 1)
@@ -1249,12 +1251,25 @@ bool all_packets_received(struct test_spec *test, struct xsk_socket_info *xsk, u
 	return false;
 }
 
+/* Packets the sockets of @test have received so far */
+static u32 rx_pkts_total(struct test_spec *test)
+{
+	u32 i, n = 0;
+
+	for (i = 0; i < test->nb_sockets; i++)
+		n += test->ifobj_rx->xsk_arr[i].pkt_stream->nb_rx_pkts;
+
+	return n;
+}
+
 static int receive_pkts(struct test_spec *test)
 {
-	struct timeval tv_end, tv_now, tv_timeout = {THREAD_TMOUT, 0};
+	struct timeval tv_cap_timeout = {RECEIVE_TMOUT, 0};
+	struct timeval tv_end, tv_now, tv_cap;
+	struct timeval tv_timeout = {THREAD_TMOUT, 0};
 	DECLARE_BITMAP(bitmap, test->nb_sockets);
 	struct xsk_socket_info *xsk;
-	u32 sock_num = 0;
+	u32 sock_num = 0, rx_pkts = 0;
 	int res, ret;
 
 	bitmap_zero(bitmap, test->nb_sockets);
@@ -1264,6 +1279,7 @@ static int receive_pkts(struct test_spec *test)
 		return TEST_FAILURE;
 
 	timeradd(&tv_now, &tv_timeout, &tv_end);
+	timeradd(&tv_now, &tv_cap_timeout, &tv_cap);
 
 	while (1) {
 		xsk = &test->ifobj_rx->xsk_arr[sock_num];
@@ -1279,7 +1295,17 @@ static int receive_pkts(struct test_spec *test)
 		if (ret)
 			return TEST_FAILURE;
 
-		if (timercmp(&tv_now, &tv_end, >)) {
+		/* The budget bounds a stall, not the whole transfer: the
+		 * sender of the test needs more time than the stream takes
+		 * to arrive.
+		 */
+		if (rx_pkts_total(test) != rx_pkts) {
+			rx_pkts = rx_pkts_total(test);
+			timeradd(&tv_now, &tv_timeout, &tv_end);
+		}
+
+		if (timercmp(&tv_now, &tv_end, >) ||
+		    timercmp(&tv_now, &tv_cap, >)) {
 			ksft_print_msg("ERROR: [%s] Receive loop timed out\n", __func__);
 			return TEST_FAILURE;
 		}
