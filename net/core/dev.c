@@ -7199,6 +7199,7 @@ static void busy_poll_stop(struct napi_struct *napi, void *have_poll_lock,
 {
 	struct bpf_net_context __bpf_net_ctx, *bpf_net_ctx;
 	unsigned long timeout = 0;
+	s64 left;
 	int rc;
 
 	/* Busy polling means there is a high chance device driver hard irq
@@ -7231,7 +7232,16 @@ static void busy_poll_stop(struct napi_struct *napi, void *have_poll_lock,
 		gro_flush_normal(&napi->gro, HZ >= 1000);
 
 		clear_bit(NAPI_STATE_SCHED, &napi->state);
-		napi_timer_start(napi, timeout);
+		/* A busy poller polls again well within the timeout. Moving
+		 * the timer each time takes the base lock and often reprograms
+		 * the clock event device: keep a pending expiry between half
+		 * a timeout and a timeout away. A longer one, as from
+		 * napi_suspend_irqs(), is cut short as before.
+		 */
+		left = hrtimer_is_queued(&napi->timer) ?
+		       hrtimer_expires_remaining(&napi->timer) : -1;
+		if (left < (s64)(timeout / 2) || left > (s64)timeout)
+			napi_timer_start(napi, timeout);
 	} else {
 		/* Use driver poll to re-enable device interrupts. */
 		rc = napi->poll(napi, budget);
