@@ -751,7 +751,7 @@ int xsk_mp_kfunc_redirect(struct xdp_buff *xdp, u64 flags)
 	 * redirect info, and it wins over what a helper call of the program
 	 * set there, before or after
 	 */
-	xdp->flags |= XDP_FLAGS_REDIRECT_XSK;
+	xdp_buff_flags_set(xdp, XDP_FLAGS_REDIRECT_XSK, 0);
 	return XDP_REDIRECT;
 }
 
