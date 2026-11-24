@@ -1000,12 +1000,71 @@ static inline u8 *__bnxt_alloc_rx_frag(struct bnxt *bp, dma_addr_t *mapping,
 	return page_address(page) + offset;
 }
 
+/* Takes the next head of the current larger page, a page pool page split in
+ * heads of a page each, as for XDP-only providers with large chunks. Each
+ * head holds one reference, as from page_pool_alloc_frag_netmem(), without
+ * a call into the page pool per head.
+ */
+static int bnxt_alloc_rx_head(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
+			      struct bnxt_sw_rx_bd *rx_buf, gfp_t gfp)
+{
+	u32 size = bnxt_rx_head_size(rxr), off = rxr->head_off;
+	netmem_ref netmem = rxr->head_netmem;
+
+	if (unlikely(!netmem || !rxr->head_left)) {
+		netmem = page_pool_alloc_netmems(rxr->page_pool, gfp);
+		if (!netmem)
+			return -ENOMEM;
+
+		page_pool_fragment_netmem(netmem, rxr->rx_page_size / size);
+		rxr->head_netmem = netmem;
+		rxr->head_va = xdp_netmem_address(netmem);
+		rxr->head_dma = page_pool_get_dma_addr_netmem(netmem);
+		rxr->head_left = rxr->rx_page_size / size;
+		off = 0;
+	}
+
+	rxr->head_left--;
+	rxr->head_off = off + size;
+	rx_buf->data = (__force void *)netmem;
+	rx_buf->data_ptr = rxr->head_va + off + bp->rx_offset;
+	rx_buf->mapping = rxr->head_dma + off + bp->rx_dma_offset;
+	rx_buf->offset = off;
+	return 0;
+}
+
+/* Gives back the references of the heads that the current page still has.
+ * Counts them as they are taken: the page size of the ring may change
+ * while a page is in use, as a queue restart with another chunk size does.
+ */
+static void bnxt_free_rx_head(struct bnxt_rx_ring_info *rxr)
+{
+	netmem_ref netmem = rxr->head_netmem;
+	u32 left = rxr->head_left;
+
+	rxr->head_netmem = 0;
+	rxr->head_left = 0;
+	if (!netmem || !left || page_pool_unref_netmem(netmem, left))
+		return;
+
+	page_pool_put_unrefed_netmem(rxr->page_pool, netmem, -1, true);
+}
+
 int bnxt_alloc_rx_data(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 		       u16 prod, gfp_t gfp)
 {
 	struct rx_bd *rxbd = &rxr->rx_desc_ring[RX_RING(bp, prod)][RX_IDX(prod)];
 	struct bnxt_sw_rx_bd *rx_buf = &rxr->rx_buf_ring[RING_RX(bp, prod)];
 	dma_addr_t mapping;
+
+	if (BNXT_RX_PAGE_MODE(bp) &&
+	    bnxt_rx_head_size(rxr) < rxr->rx_page_size) {
+		if (bnxt_alloc_rx_head(bp, rxr, rx_buf, gfp))
+			return -ENOMEM;
+
+		rxbd->rx_bd_haddr = cpu_to_le64(rx_buf->mapping);
+		return 0;
+	}
 
 	if (BNXT_RX_PAGE_MODE(bp)) {
 		unsigned int offset;
@@ -3668,6 +3727,7 @@ static void bnxt_free_one_rx_ring(struct bnxt *bp, struct bnxt_rx_ring_info *rxr
 		else
 			page_pool_free_va(rxr->head_pool, data, true);
 	}
+	bnxt_free_rx_head(rxr);
 }
 
 static void bnxt_free_one_rx_agg_ring(struct bnxt *bp, struct bnxt_rx_ring_info *rxr)
@@ -16639,6 +16699,7 @@ static int bnxt_queue_mem_alloc(struct net_device *dev,
 	clone->rx_next_cons = 0;
 	clone->need_head_pool = false;
 	clone->rx_page_size = qcfg->rx_page_size;
+	clone->head_netmem = 0;
 
 	rc = bnxt_alloc_rx_page_pool(bp, clone, rxr->page_pool->p.nid);
 	if (rc)
@@ -16936,6 +16997,10 @@ static int bnxt_queue_start(struct net_device *dev,
 	rxr->head_pool = clone->head_pool;
 	rxr->xdp_rxq = clone->xdp_rxq;
 	rxr->need_head_pool = clone->need_head_pool;
+	rxr->head_netmem = clone->head_netmem;
+	rxr->head_va = clone->head_va;
+	rxr->head_dma = clone->head_dma;
+	rxr->head_off = clone->head_off;
 
 	bnxt_copy_rx_ring(bp, rxr, clone);
 

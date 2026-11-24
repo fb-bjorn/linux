@@ -1151,6 +1151,16 @@ struct bnxt_rx_ring_info {
 	struct xdp_rxq_info	xdp_rxq;
 	struct page_pool	*page_pool;
 	struct page_pool	*head_pool;
+
+	/* Page-mode heads that share a larger page come from it in order,
+	 * see bnxt_alloc_rx_head()
+	 */
+	netmem_ref		head_netmem;
+	u8			*head_va;
+	dma_addr_t		head_dma;
+	u32			head_off;
+	/* Heads of the current page that no buffer took yet */
+	u32			head_left;
 };
 
 struct bnxt_rx_sw_stats {
