@@ -66,7 +66,7 @@ struct xdp_rxq_info {
 	struct xdp_mem_info mem;
 	u32 frag_size;
 	/* Area of the MP_XDP_ONLY provider of the page pool, see
-	 * xdp_mark_xdp_only()
+	 * xdp_init_buff()
 	 */
 	struct net_iov_area *xdp_only_area;
 	/* Shared info of buffers with %XDP_FLAGS_SINFO_EXT, in the XSk buffer
@@ -126,7 +126,8 @@ struct xdp_buff {
 
 static __always_inline void xdp_reinit_buff(struct xdp_buff *xdp)
 {
-	xdp->flags = 0;
+	/* The provider bits belong to the queue, see xdp_init_buff() */
+	xdp->flags &= XDP_FLAGS_MP_XDP_ONLY | XDP_FLAGS_SINFO_EXT;
 }
 
 /* Readers load the flags as a whole. Compilers turn |= and &= of a constant
@@ -185,32 +186,22 @@ static __always_inline void xdp_buff_clear_frag_pfmemalloc(struct xdp_buff *xdp)
 static __always_inline void
 xdp_init_buff(struct xdp_buff *xdp, u32 frame_sz, struct xdp_rxq_info *rxq)
 {
+	u32 flags = 0;
+
+	/* Every head of a queue that an XDP-only provider backs is AF_XDP
+	 * provider memory, see PP_FLAG_ALLOW_XDP_ONLY_NETMEM: its shared info
+	 * lives in the queue, and it may only go to the socket of the queue
+	 */
+	if (static_branch_unlikely(&xdp_only_mp_key) && rxq &&
+	    rxq->xdp_only_area)
+		flags = XDP_FLAGS_MP_XDP_ONLY | XDP_FLAGS_SINFO_EXT;
+
 	xdp->rxq = rxq;
 	/* Two stores: a later load of the flags alone forwards from one of
 	 * them, not from part of a wider store
 	 */
 	xdp->frame_sz = frame_sz;
-	WRITE_ONCE(xdp->flags, 0);
-}
-
-/* Drivers take the address of a head buffer with xdp_netmem_address(),
- * which for an AF_XDP memory provider lies in its XDP view, the UMEM, see
- * &net_iov_area.xdp_vaddr. Mark such buffers before the driver adds
- * fragments: their shared info lives in the queue, and they may only go to
- * the AF_XDP socket of the queue.
- */
-static __always_inline void xdp_mark_xdp_only(struct xdp_buff *xdp)
-{
-	struct net_iov_area *area = xdp->rxq->xdp_only_area;
-	unsigned long off;
-
-	off = (u8 *)xdp->data_hard_start - (u8 *)area->xdp_vaddr;
-	/* A byte-wide update would leave the next load of the flags two
-	 * stores to merge, which x86 cannot forward
-	 */
-	if (off < area->xdp_vsize)
-		WRITE_ONCE(xdp->flags, xdp->flags | XDP_FLAGS_MP_XDP_ONLY |
-				       XDP_FLAGS_SINFO_EXT);
+	WRITE_ONCE(xdp->flags, flags);
 }
 
 /* XDP view of net_iovs: a memory provider may give XDP an address for its
@@ -253,9 +244,6 @@ static __always_inline void *xdp_frag_address(const skb_frag_t *frag)
 	return addr ? addr + skb_frag_off(frag) : NULL;
 }
 
-/* Marks XDP-only buffers in @xdp->flags too: call it after
- * xdp_init_buff(), which clears the flags
- */
 static __always_inline void
 xdp_prepare_buff(struct xdp_buff *xdp, unsigned char *hard_start,
 		 int headroom, int data_len, const bool meta_valid)
@@ -266,10 +254,6 @@ xdp_prepare_buff(struct xdp_buff *xdp, unsigned char *hard_start,
 	xdp->data = data;
 	xdp->data_end = data + data_len;
 	xdp->data_meta = meta_valid ? data : data + 1;
-
-	if (static_branch_unlikely(&xdp_only_mp_key) && xdp->rxq &&
-	    unlikely(xdp->rxq->xdp_only_area))
-		xdp_mark_xdp_only(xdp);
 }
 
 /* Reserve memory area at end-of data area.

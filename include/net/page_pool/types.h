@@ -34,9 +34,10 @@
 /*
  * Allow an XDP-only memory provider of the queue (%MP_XDP_ONLY) to back the
  * pool. The driver registers the pool as the memory model of the RX queue
- * with xdp_rxq_info_reg_mem_model(), sets up XDP buffers with
- * xdp_prepare_buff() at xdp_netmem_address() of their head, and puts heads
- * back by netmem, not by address.
+ * with xdp_rxq_info_reg_mem_model(), takes the head of every XDP buffer of
+ * the queue from the pool, sets the buffer up with xdp_prepare_buff() at
+ * xdp_netmem_address() of its head, and puts heads back by netmem, not by
+ * address.
  *
  * Such a provider takes no lock, so the driver also lets one context at a
  * time use the buffers of the queue: its NAPI, or an operation that runs
