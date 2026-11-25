@@ -1113,6 +1113,9 @@ struct bnxt_rx_ring_info {
 	u16			rx_agg_prod;
 	u16			rx_sw_agg_prod;
 	u16			rx_next_cons;
+	/* Buffers that the fill of the rings could not post */
+	u16			rx_missing;
+	u16			rx_agg_missing;
 	struct bnxt_db_info	rx_db;
 	struct bnxt_db_info	rx_agg_db;
 
