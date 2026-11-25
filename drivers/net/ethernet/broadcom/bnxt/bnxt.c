@@ -3248,11 +3248,65 @@ static int __bnxt_poll_work(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
 	return rx_pkts;
 }
 
+/* The fill of a ring stops at the first buffer it cannot get, and after
+ * that the ring gets a new buffer for each one it completes, so a short
+ * ring stays short and an empty one never completes. The buffers of a
+ * memory provider may run out for a while, as AF_XDP chunks do while
+ * the FILL ring is empty, so top up such rings in NAPI, which a
+ * wakeup of the provider's user can schedule.
+ */
+static void bnxt_rx_fill_missing(struct bnxt *bp, struct bnxt_napi *bnapi)
+{
+	struct bnxt_rx_ring_info *rxr = bnapi->rx_ring;
+	u16 prod;
+
+	if (likely(!(rxr->rx_missing | rxr->rx_agg_missing)) ||
+	    bnapi->in_reset || !page_pool_is_unreadable(rxr->page_pool))
+		return;
+
+	/* The NAPI of a stopping queue still runs after the queue freed its
+	 * rings, see bnxt_queue_quiesce(): post nothing to them
+	 */
+	if (READ_ONCE(rxr->rx_ring_struct.fw_ring_id) == INVALID_HW_RING_ID)
+		return;
+
+	for (prod = rxr->rx_prod; rxr->rx_missing; rxr->rx_missing--) {
+		if (bnxt_alloc_rx_data(bp, rxr, prod, GFP_ATOMIC))
+			break;
+		prod = NEXT_RX(prod);
+	}
+	if (prod != rxr->rx_prod) {
+		rxr->rx_prod = prod;
+		bnapi->events |= BNXT_RX_EVENT;
+	}
+
+	if (READ_ONCE(rxr->rx_agg_ring_struct.fw_ring_id) ==
+	    INVALID_HW_RING_ID)
+		return;
+
+	for (prod = rxr->rx_agg_prod; rxr->rx_agg_missing;
+	     rxr->rx_agg_missing--) {
+		if (bnxt_alloc_rx_netmem(bp, rxr, prod, GFP_ATOMIC))
+			break;
+		prod = NEXT_RX_AGG(prod);
+	}
+	if (prod != rxr->rx_agg_prod) {
+		rxr->rx_agg_prod = prod;
+		bnapi->events |= BNXT_AGG_EVENT;
+	}
+}
+
 static void __bnxt_poll_work_done(struct bnxt *bp, struct bnxt_napi *bnapi,
 				  int budget)
 {
 	if ((bnapi->events & BNXT_TX_CMP_EVENT) && !bnapi->tx_fault)
 		bnapi->tx_int(bp, bnapi, budget);
+
+	/* Before the doorbells, which post what it adds. Not in a poll of
+	 * budget 0, as netpoll's, which may not take from the page pool.
+	 */
+	if (bnapi->rx_ring && budget)
+		bnxt_rx_fill_missing(bp, bnapi);
 
 	if ((bnapi->events & BNXT_RX_EVENT) && !(bnapi->in_reset)) {
 		struct bnxt_rx_ring_info *rxr = bnapi->rx_ring;
@@ -4670,6 +4724,7 @@ static void bnxt_alloc_one_rx_ring_skb(struct bnxt *bp,
 		prod = NEXT_RX(prod);
 	}
 	rxr->rx_prod = prod;
+	rxr->rx_missing = bp->rx_ring_size - i;
 }
 
 static void bnxt_alloc_one_rx_ring_netmem(struct bnxt *bp,
@@ -4691,6 +4746,7 @@ static void bnxt_alloc_one_rx_ring_netmem(struct bnxt *bp,
 		prod = NEXT_RX_AGG(prod);
 	}
 	rxr->rx_agg_prod = prod;
+	rxr->rx_agg_missing = fill_level - i;
 }
 
 static int bnxt_alloc_one_tpa_info_data(struct bnxt *bp,
@@ -7824,7 +7880,8 @@ static int bnxt_hwrm_rx_ring_free(struct bnxt *bp,
 				     RING_FREE_REQ_RING_TYPE_RX,
 				     close_path ? cmpl_ring_id :
 				     INVALID_HW_RING_ID);
-	ring->fw_ring_id = INVALID_HW_RING_ID;
+	/* Read by bnxt_rx_fill_missing() */
+	WRITE_ONCE(ring->fw_ring_id, INVALID_HW_RING_ID);
 	bp->grp_info[grp_idx].rx_fw_ring_id = INVALID_HW_RING_ID;
 	return rc;
 }
@@ -7850,7 +7907,7 @@ static int bnxt_hwrm_rx_agg_ring_free(struct bnxt *bp,
 	rc = hwrm_ring_free_send_msg(bp, ring, type,
 				     close_path ? cmpl_ring_id :
 				     INVALID_HW_RING_ID);
-	ring->fw_ring_id = INVALID_HW_RING_ID;
+	WRITE_ONCE(ring->fw_ring_id, INVALID_HW_RING_ID);
 	bp->grp_info[grp_idx].agg_fw_ring_id = INVALID_HW_RING_ID;
 	return rc;
 }
@@ -17027,6 +17084,8 @@ static int bnxt_queue_start(struct net_device *dev,
 	rxr->rx_agg_prod = clone->rx_agg_prod;
 	rxr->rx_sw_agg_prod = clone->rx_sw_agg_prod;
 	rxr->rx_next_cons = clone->rx_next_cons;
+	rxr->rx_missing = clone->rx_missing;
+	rxr->rx_agg_missing = clone->rx_agg_missing;
 	rxr->rx_tpa = clone->rx_tpa;
 	rxr->rx_tpa_idx_map = clone->rx_tpa_idx_map;
 	rxr->page_pool = clone->page_pool;
