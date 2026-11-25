@@ -910,14 +910,14 @@ of an RX descriptor:
   socket, after the descriptors of its buffers. Such a descriptor is
   never part of a packet, and it always carries XDP_RX_CHUNK_RETURNED.
 
-A first descriptor of length zero with XDP_PKT_CONTD is an empty head:
-it carries no bytes, and its address anchors the metadata in front of
-it. The data of the packet sits in the descriptors that follow. The
-kernel posts one when the device put every byte of a packet in
-fragments, as some devices do for frames larger than a page, and the
-program wrote metadata. Such a head reaches the socket only on a
-socket bound with XDP_USE_SG, as the packet then takes more than one
-descriptor.
+A first descriptor of length zero with XDP_PKT_CONTD is an empty head,
+in both directions: it carries no bytes, and its address anchors the
+metadata in front of it. The data of the packet sits in the descriptors
+that follow. On RX the kernel posts one when the device put every byte
+of a packet in fragments, as some devices do for frames larger than a
+page, and the program wrote metadata. Such a head reaches the socket
+only on a socket bound with XDP_USE_SG, as the packet then takes more
+than one descriptor.
 
 XDP_PKT_CONTD tells the two apart, never XDP_RX_CHUNK_RETURNED. The
 table assumes that the device puts no fragment of length zero in a
@@ -990,18 +990,21 @@ which drops its references in that NAPI.
 Transmitting
 ------------
 
-Sockets in this mode transmit in copy mode only. A buffer that the
-application received may go on the TX ring, within these limits:
+Sockets in this mode transmit in copy mode. A buffer that the
+application received may go on the TX ring:
 
-* TX takes no descriptor of length zero. A forwarder skips the empty
-  head of a received packet and starts the packet at the next
-  descriptor.
+* A TX packet may start with an empty head, so a packet that the
+  application received goes on the TX ring unchanged. With
+  XDP_TX_METADATA, the metadata in front of the head applies to the
+  packet; without it, the head changes nothing. The head gets its own
+  COMPLETION entry, in order. A descriptor of length zero anywhere
+  else in a packet, or without XDP_PKT_CONTD, is invalid, and its
+  packet completes unsent. Only UMEMs with explicit chunk return take
+  an empty head on TX; other UMEMs reject a length of zero.
 
-* With XDP_UMEM_TX_METADATA_LEN, every TX descriptor needs that much
-  room in front of it, in its chunk. Forwarded buffers cannot carry TX
-  metadata: a buffer that RX delivered may start anywhere in a chunk,
-  and in a chunk that it shares, the room in front of it may hold the
-  packet before it, which the metadata would overwrite.
+* With XDP_UMEM_TX_METADATA_LEN, only a TX descriptor that carries
+  XDP_TX_METADATA needs room for the metadata in front of it, in its
+  chunk, as buffers that RX delivered start anywhere in a chunk.
 
 * A TX completion returns the address of the descriptor, not its
   chunk. A chunk is the application's again only once an RX

@@ -655,6 +655,7 @@ int xsk_mp_bind(struct xsk_buff_pool *pool, struct net_device *dev,
 		return err;
 	}
 
+	pool->explicit_return = 1;
 	return 0;
 }
 

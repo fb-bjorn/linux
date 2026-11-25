@@ -89,6 +89,8 @@ struct xsk_buff_pool {
 	u32 xdp_zc_max_segs;
 	u8 tx_metadata_len; /* inherited from umem */
 	u8 cached_need_wakeup;
+	/* TX with explicit chunk return, see xp_tx_empty_head() */
+	u8 explicit_return;
 	bool uses_need_wakeup;
 	bool unaligned;
 	bool tx_sw_csum;

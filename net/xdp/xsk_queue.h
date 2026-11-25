@@ -156,17 +156,40 @@ static inline bool xp_unused_options_set(u32 options)
 	return options & ~(XDP_PKT_CONTD | XDP_TX_METADATA);
 }
 
+/* An empty head: a first descriptor of length zero that only anchors the
+ * metadata in front of it. A pool with explicit return takes one,
+ * and __xsk_generic_xmit() checks that it starts a packet.
+ */
+static inline bool xp_tx_empty_head(struct xsk_buff_pool *pool,
+				    struct xdp_desc *desc)
+{
+	return pool->explicit_return && desc->options & XDP_PKT_CONTD;
+}
+
+/* Room for TX metadata in front of a descriptor. In the device's buffer
+ * layout, buffers that RX delivered may start anywhere in a chunk, so only
+ * a descriptor that carries metadata needs it.
+ */
+static inline u32 xp_tx_meta_room(struct xsk_buff_pool *pool,
+				  struct xdp_desc *desc)
+{
+	if (pool->explicit_return && !(desc->options & XDP_TX_METADATA))
+		return 0;
+	return pool->tx_metadata_len;
+}
+
 static inline bool xp_aligned_validate_desc(struct xsk_buff_pool *pool,
 					    struct xdp_desc *desc)
 {
+	u32 meta = xp_tx_meta_room(pool, desc);
 	u64 len = desc->len;
 	u64 addr, offset;
 
-	if (!len)
+	if (!len && !xp_tx_empty_head(pool, desc))
 		return false;
 
-	/* Can overflow if desc->addr < pool->tx_metadata_len */
-	if (check_sub_overflow(desc->addr, pool->tx_metadata_len, &addr))
+	/* Can overflow if desc->addr < meta */
+	if (check_sub_overflow(desc->addr, meta, &addr))
 		return false;
 
 	offset = addr & (pool->chunk_size - 1);
@@ -176,7 +199,7 @@ static inline bool xp_aligned_validate_desc(struct xsk_buff_pool *pool,
 	 * (pool->chunk_size is ``u32``), @len is guaranteed
 	 * to be <= ``U32_MAX``.
 	 */
-	if (offset + len + pool->tx_metadata_len > pool->chunk_size)
+	if (offset + len + meta > pool->chunk_size)
 		return false;
 
 	if (addr >= pool->addrs_cnt)

@@ -44,7 +44,14 @@
 
 struct xsk_addrs {
 	u32 num_descs;
-	u64 addrs[MAX_SKB_FRAGS + 1];
+	/* The empty head of the packet, if it had one, was consumed by an
+	 * earlier call of __xsk_generic_xmit(), which released it
+	 */
+	u8 old_head;
+	/* One per descriptor: the frags of the packet, its first buffer,
+	 * and the empty head that may come in front of them
+	 */
+	u64 addrs[MAX_SKB_FRAGS + 2];
 };
 
 static struct kmem_cache *xsk_tx_generic_cache;
@@ -1008,6 +1015,56 @@ static void xsk_drop_skb(struct sk_buff *skb)
 	xs->skb = NULL;
 }
 
+static bool xsk_tx_head_waits(const struct xdp_sock *xs)
+{
+	return xs->tx_head.options & XDP_PKT_CONTD;
+}
+
+/* Complete the packet being built unsent: its skb, or an empty head that
+ * waits for its first data descriptor
+ */
+static void xsk_drop_tx_pkt(struct xdp_sock *xs)
+{
+	if (xs->skb) {
+		xsk_drop_skb(xs->skb);
+	} else if (xsk_tx_head_waits(xs)) {
+		xsk_cq_submit_addr_single_locked(xs->pool, &xs->tx_head);
+		xs->tx->invalid_descs++;
+		xs->tx_head.options = 0;
+	}
+}
+
+/* An empty head completes before the first data descriptor of its packet */
+static int xsk_skb_take_tx_head(struct sk_buff *skb, struct xdp_sock *xs,
+				struct xdp_desc *desc)
+{
+	struct xsk_addrs *xsk_addr;
+
+	xsk_inc_num_desc(skb);
+	xsk_addr = xsk_addrs_alloc(skb);
+	if (unlikely(!xsk_addr))
+		return -ENOMEM;
+
+	xsk_addr->addrs[xsk_addr->num_descs] = desc->addr;
+	xsk_addr->old_head = xs->tx_head_old;
+	xs->tx_head.options = 0;
+	xs->tx_head_old = 0;
+	return 0;
+}
+
+/* Descriptors of the packet that this call of __xsk_generic_xmit() took */
+static u32 xsk_get_num_desc_this_call(struct sk_buff *skb)
+{
+	struct xsk_addrs *xsk_addr;
+
+	if (xsk_skb_destructor_is_addr(skb))
+		return 1;
+
+	xsk_addr = (struct xsk_addrs *)skb_shinfo(skb)->destructor_arg;
+
+	return xsk_addr->num_descs - xsk_addr->old_head;
+}
+
 static int xsk_skb_metadata(struct sk_buff *skb, void *buffer,
 			    struct xdp_desc *desc, struct xsk_buff_pool *pool,
 			    u32 hr)
@@ -1046,6 +1103,20 @@ static int xsk_skb_metadata(struct sk_buff *skb, void *buffer,
 	return 0;
 }
 
+/* The metadata of a packet sits in front of its empty head, if that
+ * carries XDP_TX_METADATA, or else in front of its first data descriptor
+ */
+static int xsk_skb_first_metadata(struct sk_buff *skb, struct xdp_sock *xs,
+				  void *buffer, struct xdp_desc *desc, u32 hr)
+{
+	if (xs->tx_head.options & XDP_TX_METADATA)
+		buffer = xsk_buff_raw_get_data(xs->pool, xs->tx_head.addr);
+	else if (!(desc->options & XDP_TX_METADATA))
+		return 0;
+
+	return xsk_skb_metadata(skb, buffer, desc, xs->pool, hr);
+}
+
 static int xsk_skb_sw_csum(struct sk_buff *skb, struct xsk_buff_pool *pool)
 {
 	if (unlikely(pool->tx_sw_csum &&
@@ -1077,12 +1148,10 @@ static struct sk_buff *xsk_build_skb_zerocopy(struct xdp_sock *xs,
 			return ERR_PTR(err);
 
 		skb_reserve(skb, hr);
-		if (desc->options & XDP_TX_METADATA) {
-			err = xsk_skb_metadata(skb, buffer, desc, pool, hr);
-			if (unlikely(err)) {
-				kfree_skb(skb);
-				return ERR_PTR(err);
-			}
+		err = xsk_skb_first_metadata(skb, xs, buffer, desc, hr);
+		if (unlikely(err)) {
+			kfree_skb(skb);
+			return ERR_PTR(err);
 		}
 	} else {
 		struct xsk_addrs *xsk_addr;
@@ -1166,12 +1235,9 @@ static struct sk_buff *xsk_build_skb(struct xdp_sock *xs,
 			if (unlikely(err))
 				goto free_err;
 
-			if (desc->options & XDP_TX_METADATA) {
-				err = xsk_skb_metadata(skb, buffer, desc,
-						       xs->pool, hr);
-				if (unlikely(err))
-					goto free_err;
-			}
+			err = xsk_skb_first_metadata(skb, xs, buffer, desc, hr);
+			if (unlikely(err))
+				goto free_err;
 		} else {
 			int nr_frags = skb_shinfo(skb)->nr_frags;
 			struct xsk_addrs *xsk_addr;
@@ -1207,9 +1273,20 @@ static struct sk_buff *xsk_build_skb(struct xdp_sock *xs,
 	}
 
 	if (!xs->skb) {
-		err = xsk_skb_init_misc(skb, xs, desc->addr);
+		bool head = xsk_tx_head_waits(xs);
+
+		err = xsk_skb_init_misc(skb, xs,
+					head ? xs->tx_head.addr : desc->addr);
 		if (unlikely(err))
 			goto free_err;
+		if (head) {
+			err = xsk_skb_take_tx_head(skb, xs, desc);
+			if (unlikely(err)) {
+				/* The head waits for the retry */
+				skb->destructor = sock_wfree;
+				goto free_err;
+			}
+		}
 	}
 	xsk_inc_num_desc(skb);
 
@@ -1227,6 +1304,7 @@ free_err:
 		} else {
 			xsk_cq_cancel_locked(xs->pool, 1);
 			xs->tx->invalid_descs++;
+			xsk_drop_tx_pkt(xs);
 		}
 		xskq_cons_release(xs->tx);
 	} else {
@@ -1248,6 +1326,8 @@ static int __xsk_generic_xmit(struct sock *sk)
 
 	mutex_lock(&xs->mutex);
 	cached_cons = xs->tx->cached_cons;
+	/* A head still waiting here was released by an earlier call */
+	xs->tx_head_old = xsk_tx_head_waits(xs);
 
 	/* Since we dropped the RCU read lock, the socket state might have changed. */
 	if (unlikely(!xsk_is_bound(xs))) {
@@ -1284,6 +1364,24 @@ static int __xsk_generic_xmit(struct sock *sk)
 			continue;
 		}
 
+		/* An empty head waits for the first data descriptor of its
+		 * packet. Within a packet a length of zero is invalid.
+		 */
+		if (unlikely(!desc.len)) {
+			if (!xs->skb && !xsk_tx_head_waits(xs)) {
+				xs->tx_head = desc;
+				xs->tx_head_old = 0;
+				xskq_cons_release(xs->tx);
+				continue;
+			}
+			xsk_drop_tx_pkt(xs);
+			xsk_cq_submit_addr_single_locked(xs->pool, &desc);
+			xs->tx->invalid_descs++;
+			xs->drain_cont = true;
+			xskq_cons_release(xs->tx);
+			continue;
+		}
+
 		skb = xsk_build_skb(xs, &desc);
 		if (IS_ERR(skb)) {
 			err = PTR_ERR(skb);
@@ -1310,8 +1408,11 @@ static int __xsk_generic_xmit(struct sock *sk)
 
 		err = __dev_direct_xmit(skb, xs->queue_id);
 		if  (err == NETDEV_TX_BUSY) {
-			/* Tell user-space to retry the send */
-			xskq_cons_cancel_n(xs->tx, xsk_get_num_desc(skb));
+			/* Tell user-space to retry the send. A head that an
+			 * earlier call released stays consumed.
+			 */
+			xskq_cons_cancel_n(xs->tx,
+					   xsk_get_num_desc_this_call(skb));
 			xsk_consume_skb(skb);
 			err = -EAGAIN;
 			goto out;
@@ -1329,20 +1430,19 @@ static int __xsk_generic_xmit(struct sock *sk)
 	}
 
 	if (xskq_has_descs(xs->tx)) {
-		bool drain = xs->skb || xs->drain_cont || xp_mb_desc(&desc);
+		bool drain = xs->skb || xsk_tx_head_waits(xs) ||
+			     xs->drain_cont || xp_mb_desc(&desc);
 
 		err = xsk_cq_reserve_locked(xs->pool);
 		if (err) {
 			xs->tx->invalid_descs--;
-			if (xs->skb)
-				xsk_drop_skb(xs->skb);
+			xsk_drop_tx_pkt(xs);
 			xs->drain_cont = drain;
 			err = -EAGAIN;
 			goto out;
 		}
 
-		if (xs->skb)
-			xsk_drop_skb(xs->skb);
+		xsk_drop_tx_pkt(xs);
 
 		xsk_cq_submit_addr_single_locked(xs->pool, &desc);
 
@@ -1625,8 +1725,7 @@ static int xsk_release(struct socket *sock)
 
 	net = sock_net(sk);
 
-	if (xs->skb)
-		xsk_drop_skb(xs->skb);
+	xsk_drop_tx_pkt(xs);
 
 	mutex_lock(&net->xdp.lock);
 	sk_del_node_init_rcu(sk);

@@ -81,6 +81,13 @@ struct xdp_sock {
 	 */
 	struct sk_buff *skb;
 	bool drain_cont;
+	/* An empty head waiting for the first data descriptor of its packet,
+	 * if its options carry XDP_PKT_CONTD. tx_head_old says that an
+	 * earlier call of __xsk_generic_xmit() released it, so a rewind
+	 * must not take it back.
+	 */
+	struct xdp_desc tx_head;
+	u8 tx_head_old;
 
 	struct list_head map_list;
 	/* Protects map_list */
