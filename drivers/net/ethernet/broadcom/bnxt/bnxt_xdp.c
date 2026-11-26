@@ -492,7 +492,7 @@ bnxt_xdp_build_skb(struct bnxt *bp, struct sk_buff *skb, u8 num_frags,
 		return NULL;
 
 	xdp_update_skb_frags_info(skb, num_frags, sinfo->xdp_frags_size,
-				  rxr->rx_page_size * num_frags,
+				  rxr->rx_agg_size * num_frags,
 				  xdp_buff_get_skb_flags(xdp));
 	return skb;
 }

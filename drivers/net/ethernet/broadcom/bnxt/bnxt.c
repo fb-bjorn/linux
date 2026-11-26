@@ -1035,14 +1035,14 @@ static bool bnxt_separate_head_pool(struct bnxt_rx_ring_info *rxr)
 
 static netmem_ref __bnxt_alloc_rx_netmem(struct bnxt *bp, dma_addr_t *mapping,
 					 struct bnxt_rx_ring_info *rxr,
-					 unsigned int *offset,
-					 gfp_t gfp)
+					 unsigned int size,
+					 unsigned int *offset, gfp_t gfp)
 {
 	netmem_ref netmem;
 
-	if (rxr->rx_page_size < PAGE_SIZE) {
+	if (size < PAGE_SIZE << rxr->page_pool->p.order) {
 		netmem = page_pool_alloc_frag_netmem(rxr->page_pool, offset,
-						     rxr->rx_page_size, gfp);
+						     size, gfp);
 	} else {
 		netmem = page_pool_alloc_netmems(rxr->page_pool, gfp);
 		*offset = 0;
@@ -1211,6 +1211,55 @@ static inline u16 bnxt_find_next_agg_idx(struct bnxt_rx_ring_info *rxr, u16 idx)
 	return next;
 }
 
+/* Takes the next aggregation buffer of the current page of an AF_XDP
+ * memory provider, a page pool page split in buffers that hold one reference
+ * each, as from page_pool_alloc_frag_netmem(). The page pool holds no
+ * part of the page, so that a stop, with the NAPI off, gives back what the
+ * ring did not take, see bnxt_free_rx_agg(). A page pool that a restart
+ * destroys after the new queue started would give it back to the provider
+ * while the new NAPI runs.
+ */
+static netmem_ref bnxt_alloc_rx_agg(struct bnxt *bp,
+				    struct bnxt_rx_ring_info *rxr,
+				    dma_addr_t *mapping, unsigned int *offset,
+				    gfp_t gfp)
+{
+	u32 size = rxr->rx_agg_size;
+	netmem_ref netmem;
+
+	netmem = rxr->agg_netmem;
+	if (unlikely(!netmem || !rxr->agg_left)) {
+		netmem = page_pool_alloc_netmems(rxr->page_pool, gfp);
+		if (!netmem)
+			return 0;
+
+		rxr->agg_left = (PAGE_SIZE << rxr->page_pool->p.order) / size;
+		page_pool_fragment_netmem(netmem, rxr->agg_left);
+		rxr->agg_netmem = netmem;
+		rxr->agg_off = 0;
+	}
+
+	rxr->agg_left--;
+	*offset = rxr->agg_off;
+	rxr->agg_off += size;
+	*mapping = page_pool_get_dma_addr_netmem(netmem) + *offset;
+	return netmem;
+}
+
+/* Gives back the references of the buffers that the current page still has */
+static void bnxt_free_rx_agg(struct bnxt_rx_ring_info *rxr)
+{
+	netmem_ref netmem = rxr->agg_netmem;
+	u32 left = rxr->agg_left;
+
+	rxr->agg_netmem = 0;
+	rxr->agg_left = 0;
+	if (!netmem || !left || page_pool_unref_netmem(netmem, left))
+		return;
+
+	page_pool_put_unrefed_netmem(rxr->page_pool, netmem, -1, true);
+}
+
 static int bnxt_alloc_rx_netmem(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 				u16 prod, gfp_t gfp)
 {
@@ -1222,7 +1271,11 @@ static int bnxt_alloc_rx_netmem(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 	dma_addr_t mapping;
 	netmem_ref netmem;
 
-	netmem = __bnxt_alloc_rx_netmem(bp, &mapping, rxr, &offset, gfp);
+	if (rxr->rx_carve_agg)
+		netmem = bnxt_alloc_rx_agg(bp, rxr, &mapping, &offset, gfp);
+	else
+		netmem = __bnxt_alloc_rx_netmem(bp, &mapping, rxr,
+						rxr->rx_agg_size, &offset, gfp);
 	if (!netmem)
 		return -ENOMEM;
 
@@ -1468,6 +1521,7 @@ static u32 __bnxt_rx_agg_netmems(struct bnxt *bp,
 		struct rx_agg_cmp *agg;
 		u16 cons, frag_len;
 		netmem_ref netmem;
+		u32 offset;
 
 		if (p5_tpa)
 			agg = bnxt_get_tpa_agg_p5(bp, rxr, idx, i);
@@ -1481,7 +1535,7 @@ static u32 __bnxt_rx_agg_netmems(struct bnxt *bp,
 		if (skb) {
 			skb_add_rx_frag_netmem(skb, i, cons_rx_buf->netmem,
 					       cons_rx_buf->offset,
-					       frag_len, rxr->rx_page_size);
+					       frag_len, rxr->rx_agg_size);
 		} else {
 			skb_frag_t *frag = &shinfo->frags[i];
 
@@ -1497,6 +1551,7 @@ static u32 __bnxt_rx_agg_netmems(struct bnxt *bp,
 		 * need to clear the cons entry now.
 		 */
 		netmem = cons_rx_buf->netmem;
+		offset = cons_rx_buf->offset;
 		cons_rx_buf->netmem = 0;
 
 		if (xdp && netmem_is_pfmemalloc(netmem))
@@ -1506,7 +1561,7 @@ static u32 __bnxt_rx_agg_netmems(struct bnxt *bp,
 			if (skb) {
 				skb->len -= frag_len;
 				skb->data_len -= frag_len;
-				skb->truesize -= rxr->rx_page_size;
+				skb->truesize -= rxr->rx_agg_size;
 			}
 
 			--shinfo->nr_frags;
@@ -1520,8 +1575,8 @@ static u32 __bnxt_rx_agg_netmems(struct bnxt *bp,
 			return 0;
 		}
 
-		page_pool_dma_sync_netmem_for_cpu(rxr->page_pool, netmem, 0,
-						  rxr->rx_page_size);
+		page_pool_dma_sync_netmem_for_cpu(rxr->page_pool, netmem,
+						  offset, rxr->rx_agg_size);
 
 		total_frag_len += frag_len;
 		prod = NEXT_RX_AGG(prod);
@@ -3846,6 +3901,7 @@ static void bnxt_free_one_rx_agg_ring(struct bnxt *bp, struct bnxt_rx_ring_info 
 
 		page_pool_recycle_direct_netmem(rxr->page_pool, netmem);
 	}
+	bnxt_free_rx_agg(rxr);
 }
 
 static void bnxt_free_one_tpa_info_data(struct bnxt *bp,
@@ -4164,10 +4220,11 @@ static int bnxt_rx_agg_ring_fill_level(struct bnxt *bp,
 	 * we keep the ring sizes uniform and also want uniform amount
 	 * of bytes consumed per ring, so cap how much of the rings we fill.
 	 */
+	unsigned int agg_size = bnxt_rx_agg_size(bp, rxr);
 	int fill_level = bp->rx_agg_ring_size;
 
-	if (rxr->rx_page_size > BNXT_RX_PAGE_SIZE)
-		fill_level /= rxr->rx_page_size / BNXT_RX_PAGE_SIZE;
+	if (agg_size > BNXT_RX_PAGE_SIZE)
+		fill_level /= agg_size / BNXT_RX_PAGE_SIZE;
 
 	return fill_level;
 }
@@ -4176,16 +4233,19 @@ static int bnxt_alloc_rx_page_pool(struct bnxt *bp,
 				   struct bnxt_rx_ring_info *rxr,
 				   int numa_node)
 {
-	unsigned int agg_size_fac = max(PAGE_SIZE, rxr->rx_page_size) /
-				    rxr->rx_page_size;
 	const unsigned int rx_size_fac = PAGE_SIZE / SZ_4K;
 	struct page_pool_params pp = { 0 };
 	struct page_pool *pool;
+	u32 page_size;
 
 	pp.order = get_order(rxr->rx_page_size);
-	pp.pool_size = bnxt_rx_agg_ring_fill_level(bp, rxr) / agg_size_fac;
+	page_size = PAGE_SIZE << pp.order;
+	/* In pages of the pool, which may hold several buffers or heads */
+	pp.pool_size = DIV_ROUND_UP(bnxt_rx_agg_ring_fill_level(bp, rxr) *
+				    bnxt_rx_agg_size(bp, rxr), page_size);
 	if (BNXT_RX_PAGE_MODE(bp))
-		pp.pool_size += bp->rx_ring_size / rx_size_fac >> pp.order;
+		pp.pool_size += DIV_ROUND_UP(bp->rx_ring_size *
+					     bnxt_rx_head_size(rxr), page_size);
 
 	pp.nid = numa_node;
 	pp.netdev = bp->dev;
@@ -4211,6 +4271,9 @@ static int bnxt_alloc_rx_page_pool(struct bnxt *bp,
 	rxr->rx_head_size = bnxt_rx_head_size(rxr);
 	rxr->rx_carve_heads = BNXT_RX_PAGE_MODE(bp) &&
 			      rxr->rx_head_size < PAGE_SIZE << pp.order;
+	rxr->rx_agg_size = bnxt_rx_agg_size(bp, rxr);
+	rxr->rx_carve_agg = BNXT_RX_PAGE_MODE(bp) &&
+			    page_pool_is_unreadable(pool);
 
 	/* Page mode takes its heads from the provider too */
 	rxr->need_head_pool = page_pool_is_unreadable(pool) &&
@@ -4904,7 +4967,7 @@ static void bnxt_init_one_rx_agg_ring_rxbd(struct bnxt *bp,
 	ring = &rxr->rx_agg_ring_struct;
 	ring->fw_ring_id = INVALID_HW_RING_ID;
 	if ((bp->flags & BNXT_FLAG_AGG_RINGS)) {
-		type = ((u32)rxr->rx_page_size << RX_BD_LEN_SHIFT) |
+		type = (bnxt_rx_agg_size(bp, rxr) << RX_BD_LEN_SHIFT) |
 			RX_BD_TYPE_RX_AGG_BD;
 
 		/* Disable EOP if TPA is enabled to prevent overlapping zero
@@ -5175,6 +5238,7 @@ void bnxt_set_ring_params(struct bnxt *bp)
 	ring_size = bp->rx_ring_size;
 	bp->rx_agg_ring_size = 0;
 	bp->rx_agg_nr_pages = 0;
+	bp->rx_page_agg_size = 0;
 
 	if (bp->flags & BNXT_FLAG_TPA || bp->flags & BNXT_FLAG_HDS)
 		agg_factor = min_t(u32, 4, 65536 / BNXT_RX_PAGE_SIZE);
@@ -5211,10 +5275,15 @@ void bnxt_set_ring_params(struct bnxt *bp)
 		bp->rx_agg_ring_mask = (bp->rx_agg_nr_pages * RX_DESC_CNT) - 1;
 
 		if (BNXT_RX_PAGE_MODE(bp)) {
+			u32 frame = rx_size;
+
 			rx_space = PAGE_SIZE;
 			rx_size = PAGE_SIZE -
 				  ALIGN(max(NET_SKB_PAD, XDP_PACKET_HEADROOM), 8) -
 				  SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
+			/* What a frame leaves for the aggregation ring */
+			bp->rx_page_agg_size =
+				roundup_pow_of_two(frame - rx_size);
 		} else {
 			rx_size = max3(BNXT_MIN_RX_HDR_BUF,
 				       bp->rx_copybreak,
@@ -7510,7 +7579,7 @@ static void bnxt_set_rx_ring_params_p5(struct bnxt *bp, u32 ring_type,
 	if (ring_type == HWRM_RING_ALLOC_AGG) {
 		req->ring_type = RING_ALLOC_REQ_RING_TYPE_RX_AGG;
 		req->rx_ring_id = cpu_to_le16(grp_info->rx_fw_ring_id);
-		req->rx_buf_size = cpu_to_le16(rxr->rx_page_size);
+		req->rx_buf_size = cpu_to_le16(bnxt_rx_agg_size(bp, rxr));
 		enables |= RING_ALLOC_REQ_ENABLES_RX_RING_ID_VALID;
 	} else {
 		req->rx_buf_size = cpu_to_le16(bp->rx_buf_use_size);
@@ -16825,6 +16894,7 @@ static int bnxt_validate_qcfg(struct net_device *dev,
 			      struct netdev_queue_config *qcfg,
 			      struct netlink_ext_ack *extack)
 {
+	u32 max_size = BNXT_MAX_RX_PAGE_SIZE;
 	struct bnxt *bp = netdev_priv(dev);
 
 	/* Older chips need MSS calc so rx_page_size is not supported */
@@ -16835,8 +16905,15 @@ static int bnxt_validate_qcfg(struct net_device *dev,
 	if (!is_power_of_2(qcfg->rx_page_size))
 		return -ERANGE;
 
+	/* Page mode posts buffers of at most the device's limit out of
+	 * larger pages, see bnxt_rx_agg_size(). It runs next to AF_XDP
+	 * memory providers only, whose chunks may be larger than a page.
+	 */
+	if (BNXT_RX_PAGE_MODE(bp))
+		max_size = PAGE_SIZE << MAX_PAGE_ORDER;
+
 	if (qcfg->rx_page_size < BNXT_RX_PAGE_SIZE ||
-	    qcfg->rx_page_size > BNXT_MAX_RX_PAGE_SIZE)
+	    qcfg->rx_page_size > max_size)
 		return -ERANGE;
 
 	return 0;
@@ -16872,6 +16949,8 @@ static int bnxt_queue_mem_alloc(struct net_device *dev,
 	clone->rx_next_cons = 0;
 	clone->need_head_pool = false;
 	clone->rx_page_size = qcfg->rx_page_size;
+	clone->agg_netmem = 0;
+	clone->agg_left = 0;
 	clone->head_netmem = 0;
 
 	rc = bnxt_alloc_rx_page_pool(bp, clone, rxr->page_pool->p.nid);
@@ -17183,7 +17262,9 @@ static int bnxt_queue_start(struct net_device *dev,
 	rxr->xdp_rxq = clone->xdp_rxq;
 	rxr->need_head_pool = clone->need_head_pool;
 	rxr->rx_head_size = clone->rx_head_size;
+	rxr->rx_agg_size = clone->rx_agg_size;
 	rxr->rx_carve_heads = clone->rx_carve_heads;
+	rxr->rx_carve_agg = clone->rx_carve_agg;
 
 	bnxt_copy_rx_ring(bp, rxr, clone);
 
