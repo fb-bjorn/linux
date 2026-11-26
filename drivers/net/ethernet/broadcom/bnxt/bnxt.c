@@ -1082,8 +1082,9 @@ static int bnxt_alloc_rx_netmem(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 	dma_addr_t mapping;
 	netmem_ref netmem;
 
-	netmem = __bnxt_alloc_rx_netmem(bp, &mapping, rxr, rxr->rx_page_size,
-					&offset, gfp);
+	netmem = __bnxt_alloc_rx_netmem(bp, &mapping, rxr,
+					bnxt_rx_agg_size(bp, rxr), &offset,
+					gfp);
 	if (!netmem)
 		return -ENOMEM;
 
@@ -1329,6 +1330,7 @@ static u32 __bnxt_rx_agg_netmems(struct bnxt *bp,
 		struct rx_agg_cmp *agg;
 		u16 cons, frag_len;
 		netmem_ref netmem;
+		u32 offset;
 
 		if (p5_tpa)
 			agg = bnxt_get_tpa_agg_p5(bp, rxr, idx, i);
@@ -1342,7 +1344,8 @@ static u32 __bnxt_rx_agg_netmems(struct bnxt *bp,
 		if (skb) {
 			skb_add_rx_frag_netmem(skb, i, cons_rx_buf->netmem,
 					       cons_rx_buf->offset,
-					       frag_len, rxr->rx_page_size);
+					       frag_len,
+					       bnxt_rx_agg_size(bp, rxr));
 		} else {
 			skb_frag_t *frag = &shinfo->frags[i];
 
@@ -1358,6 +1361,7 @@ static u32 __bnxt_rx_agg_netmems(struct bnxt *bp,
 		 * need to clear the cons entry now.
 		 */
 		netmem = cons_rx_buf->netmem;
+		offset = cons_rx_buf->offset;
 		cons_rx_buf->netmem = 0;
 
 		if (xdp && netmem_is_pfmemalloc(netmem))
@@ -1367,7 +1371,7 @@ static u32 __bnxt_rx_agg_netmems(struct bnxt *bp,
 			if (skb) {
 				skb->len -= frag_len;
 				skb->data_len -= frag_len;
-				skb->truesize -= rxr->rx_page_size;
+				skb->truesize -= bnxt_rx_agg_size(bp, rxr);
 			}
 
 			--shinfo->nr_frags;
@@ -1381,8 +1385,9 @@ static u32 __bnxt_rx_agg_netmems(struct bnxt *bp,
 			return 0;
 		}
 
-		page_pool_dma_sync_netmem_for_cpu(rxr->page_pool, netmem, 0,
-						  rxr->rx_page_size);
+		page_pool_dma_sync_netmem_for_cpu(rxr->page_pool, netmem,
+						  offset,
+						  bnxt_rx_agg_size(bp, rxr));
 
 		total_frag_len += frag_len;
 		prod = NEXT_RX_AGG(prod);
@@ -4001,10 +4006,11 @@ static int bnxt_rx_agg_ring_fill_level(struct bnxt *bp,
 	 * we keep the ring sizes uniform and also want uniform amount
 	 * of bytes consumed per ring, so cap how much of the rings we fill.
 	 */
+	unsigned int agg_size = bnxt_rx_agg_size(bp, rxr);
 	int fill_level = bp->rx_agg_ring_size;
 
-	if (rxr->rx_page_size > BNXT_RX_PAGE_SIZE)
-		fill_level /= rxr->rx_page_size / BNXT_RX_PAGE_SIZE;
+	if (agg_size > BNXT_RX_PAGE_SIZE)
+		fill_level /= agg_size / BNXT_RX_PAGE_SIZE;
 
 	return fill_level;
 }
@@ -4736,7 +4742,7 @@ static void bnxt_init_one_rx_agg_ring_rxbd(struct bnxt *bp,
 	ring = &rxr->rx_agg_ring_struct;
 	ring->fw_ring_id = INVALID_HW_RING_ID;
 	if ((bp->flags & BNXT_FLAG_AGG_RINGS)) {
-		type = ((u32)rxr->rx_page_size << RX_BD_LEN_SHIFT) |
+		type = (bnxt_rx_agg_size(bp, rxr) << RX_BD_LEN_SHIFT) |
 			RX_BD_TYPE_RX_AGG_BD;
 
 		/* Disable EOP if TPA is enabled to prevent overlapping zero
@@ -5007,6 +5013,7 @@ void bnxt_set_ring_params(struct bnxt *bp)
 	ring_size = bp->rx_ring_size;
 	bp->rx_agg_ring_size = 0;
 	bp->rx_agg_nr_pages = 0;
+	bp->rx_page_agg_size = 0;
 
 	if (bp->flags & BNXT_FLAG_TPA || bp->flags & BNXT_FLAG_HDS)
 		agg_factor = min_t(u32, 4, 65536 / BNXT_RX_PAGE_SIZE);
@@ -5043,10 +5050,15 @@ void bnxt_set_ring_params(struct bnxt *bp)
 		bp->rx_agg_ring_mask = (bp->rx_agg_nr_pages * RX_DESC_CNT) - 1;
 
 		if (BNXT_RX_PAGE_MODE(bp)) {
+			u32 frame = rx_size;
+
 			rx_space = PAGE_SIZE;
 			rx_size = PAGE_SIZE -
 				  ALIGN(max(NET_SKB_PAD, XDP_PACKET_HEADROOM), 8) -
 				  SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
+			/* What a frame leaves for the aggregation ring */
+			bp->rx_page_agg_size =
+				roundup_pow_of_two(frame - rx_size);
 		} else {
 			rx_size = max3(BNXT_MIN_RX_HDR_BUF,
 				       bp->rx_copybreak,
@@ -7342,7 +7354,7 @@ static void bnxt_set_rx_ring_params_p5(struct bnxt *bp, u32 ring_type,
 	if (ring_type == HWRM_RING_ALLOC_AGG) {
 		req->ring_type = RING_ALLOC_REQ_RING_TYPE_RX_AGG;
 		req->rx_ring_id = cpu_to_le16(grp_info->rx_fw_ring_id);
-		req->rx_buf_size = cpu_to_le16(rxr->rx_page_size);
+		req->rx_buf_size = cpu_to_le16(bnxt_rx_agg_size(bp, rxr));
 		enables |= RING_ALLOC_REQ_ENABLES_RX_RING_ID_VALID;
 	} else {
 		req->rx_buf_size = cpu_to_le16(bp->rx_buf_use_size);
@@ -16572,6 +16584,7 @@ static int bnxt_validate_qcfg(struct net_device *dev,
 			      struct netdev_queue_config *qcfg,
 			      struct netlink_ext_ack *extack)
 {
+	u32 max_size = BNXT_MAX_RX_PAGE_SIZE;
 	struct bnxt *bp = netdev_priv(dev);
 
 	/* Older chips need MSS calc so rx_page_size is not supported */
@@ -16582,8 +16595,15 @@ static int bnxt_validate_qcfg(struct net_device *dev,
 	if (!is_power_of_2(qcfg->rx_page_size))
 		return -ERANGE;
 
+	/* Page mode posts buffers of at most the device's limit out of
+	 * larger pages, see bnxt_rx_agg_size(). It runs next to XDP-only
+	 * providers only, such as AF_XDP memory providers with large chunks.
+	 */
+	if (BNXT_RX_PAGE_MODE(bp))
+		max_size = PAGE_SIZE << MAX_PAGE_ORDER;
+
 	if (qcfg->rx_page_size < BNXT_RX_PAGE_SIZE ||
-	    qcfg->rx_page_size > BNXT_MAX_RX_PAGE_SIZE)
+	    qcfg->rx_page_size > max_size)
 		return -ERANGE;
 
 	return 0;
