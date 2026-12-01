@@ -58,15 +58,79 @@ int mlx5e_xdp_max_mtu(struct mlx5e_params *params,
 	return MLX5E_HW2SW_MTU(params, SKB_MAX_HEAD(hr));
 }
 
+static bool mlx5e_xdp_map_xmit(struct mlx5e_xdpsq *sq,
+			       struct xdp_frame *xdpf)
+{
+	struct mlx5e_xmit_data_frags xdptxdf = {};
+	dma_addr_t dma_arr[MAX_SKB_FRAGS];
+	struct mlx5e_xmit_data *xdptxd;
+	int nr_frags = 0;
+	int i;
+
+	xdptxd = &xdptxdf.xd;
+	xdptxd->data = xdpf->data;
+	xdptxd->len = xdpf->len;
+	xdptxd->has_frags = xdp_frame_has_frags(xdpf);
+	xdptxd->dma_addr = dma_map_single(sq->pdev, xdptxd->data,
+					  xdptxd->len, DMA_TO_DEVICE);
+	if (dma_mapping_error(sq->pdev, xdptxd->dma_addr))
+		return false;
+
+	if (xdptxd->has_frags) {
+		xdptxdf.sinfo = xdp_get_shared_info_from_frame(xdpf);
+		xdptxdf.dma_arr = dma_arr;
+		for (i = 0; i < xdptxdf.sinfo->nr_frags; i++) {
+			skb_frag_t *frag = &xdptxdf.sinfo->frags[i];
+			u32 len = skb_frag_size(frag);
+			void *data = skb_frag_address(frag);
+
+			dma_arr[i] = dma_map_single(sq->pdev, data, len,
+						    DMA_TO_DEVICE);
+			if (dma_mapping_error(sq->pdev, dma_arr[i]))
+				goto unmap;
+			nr_frags++;
+		}
+	}
+
+	if (!INDIRECT_CALL_2(sq->xmit_xdp_frame, mlx5e_xmit_xdp_frame_mpwqe,
+			     mlx5e_xmit_xdp_frame, sq, xdptxd, 0, NULL))
+		goto unmap;
+
+	mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
+			     (union mlx5e_xdp_info)
+			     { .mode = MLX5E_XDP_XMIT_MODE_FRAME });
+	mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
+			     (union mlx5e_xdp_info) { .frame.xdpf = xdpf });
+	mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
+			     (union mlx5e_xdp_info)
+			     { .frame.dma_addr = xdptxd->dma_addr });
+	for (i = 0; i < nr_frags; i++)
+		mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
+				     (union mlx5e_xdp_info)
+				     { .frame.dma_addr = dma_arr[i] });
+	return true;
+
+unmap:
+	while (nr_frags) {
+		i = --nr_frags;
+		dma_unmap_single(sq->pdev, dma_arr[i],
+				 skb_frag_size(&xdptxdf.sinfo->frags[i]),
+				 DMA_TO_DEVICE);
+	}
+	dma_unmap_single(sq->pdev, xdptxd->dma_addr, xdptxd->len,
+			 DMA_TO_DEVICE);
+	return false;
+}
+
 static inline bool
 mlx5e_xmit_xdp_buff(struct mlx5e_xdpsq *sq, struct mlx5e_rq *rq,
 		    struct xdp_buff *xdp)
 {
-	struct page *page = virt_to_page(xdp->data);
 	struct mlx5e_xmit_data_frags xdptxdf = {};
 	struct mlx5e_xmit_data *xdptxd;
 	struct xdp_frame *xdpf;
 	dma_addr_t dma_addr;
+	struct page *page;
 	int i;
 
 	xdpf = xdp_convert_buff_to_frame(xdp);
@@ -79,47 +143,12 @@ mlx5e_xmit_xdp_buff(struct mlx5e_xdpsq *sq, struct mlx5e_rq *rq,
 	xdptxd->has_frags = xdp_frame_has_frags(xdpf);
 
 	if (xdp->rxq->mem.type == MEM_TYPE_XSK_BUFF_POOL) {
-		/* The xdp_buff was in the UMEM and was copied into a newly
-		 * allocated page. The UMEM page was returned via the ZCA, and
-		 * this new page has to be mapped at this point and has to be
-		 * unmapped and returned via xdp_return_frame on completion.
-		 */
-
-		/* Prevent double recycling of the UMEM page. Even in case this
-		 * function returns false, the xdp_buff shouldn't be recycled,
-		 * as it was already done in xdp_convert_zc_to_xdp_frame.
-		 */
-		__set_bit(MLX5E_RQ_FLAG_XDP_XMIT, rq->flags); /* non-atomic */
-
-		if (unlikely(xdptxd->has_frags))
-			return false;
-
-		dma_addr = dma_map_single(sq->pdev, xdptxd->data, xdptxd->len,
-					  DMA_TO_DEVICE);
-		if (dma_mapping_error(sq->pdev, dma_addr)) {
+		/* Conversion has already recycled the UMEM buffers. */
+		__set_bit(MLX5E_RQ_FLAG_XDP_XMIT, rq->flags);
+		if (!mlx5e_xdp_map_xmit(sq, xdpf)) {
 			xdp_return_frame(xdpf);
 			return false;
 		}
-
-		xdptxd->dma_addr = dma_addr;
-
-		if (unlikely(!INDIRECT_CALL_2(sq->xmit_xdp_frame,
-					      mlx5e_xmit_xdp_frame_mpwqe,
-					      mlx5e_xmit_xdp_frame,
-					      sq, xdptxd, 0, NULL))) {
-			dma_unmap_single(sq->pdev, dma_addr, xdptxd->len,
-					 DMA_TO_DEVICE);
-			xdp_return_frame(xdpf);
-			return false;
-		}
-
-		/* xmit_mode == MLX5E_XDP_XMIT_MODE_FRAME */
-		mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
-				     (union mlx5e_xdp_info) { .mode = MLX5E_XDP_XMIT_MODE_FRAME });
-		mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
-				     (union mlx5e_xdp_info) { .frame.xdpf = xdpf });
-		mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
-				     (union mlx5e_xdp_info) { .frame.dma_addr = dma_addr });
 		return true;
 	}
 
@@ -129,6 +158,7 @@ mlx5e_xmit_xdp_buff(struct mlx5e_xdpsq *sq, struct mlx5e_rq *rq,
 	 * mode.
 	 */
 
+	page = virt_to_page(xdpf->data);
 	dma_addr = page_pool_get_dma_addr(page) + offset_in_page(xdpf->data);
 	dma_sync_single_for_device(sq->pdev, dma_addr, xdptxd->len, DMA_BIDIRECTIONAL);
 
@@ -878,79 +908,11 @@ int mlx5e_xdp_xmit(struct net_device *dev, int n, struct xdp_frame **frames,
 	sq = priv->channels.c[sq_num]->xdpsq;
 
 	for (i = 0; i < n; i++) {
-		struct mlx5e_xmit_data_frags xdptxdf = {};
-		struct xdp_frame *xdpf = frames[i];
-		dma_addr_t dma_arr[MAX_SKB_FRAGS];
-		struct mlx5e_xmit_data *xdptxd;
-		bool ret;
-
-		xdptxd = &xdptxdf.xd;
-		xdptxd->data = xdpf->data;
-		xdptxd->len = xdpf->len;
-		xdptxd->has_frags = xdp_frame_has_frags(xdpf);
-		xdptxd->dma_addr = dma_map_single(sq->pdev, xdptxd->data,
-						  xdptxd->len, DMA_TO_DEVICE);
-
-		if (unlikely(dma_mapping_error(sq->pdev, xdptxd->dma_addr)))
+		if (!mlx5e_xdp_map_xmit(sq, frames[i]))
 			break;
-
-		if (xdptxd->has_frags) {
-			int j;
-
-			xdptxdf.sinfo = xdp_get_shared_info_from_frame(xdpf);
-			xdptxdf.dma_arr = dma_arr;
-			for (j = 0; j < xdptxdf.sinfo->nr_frags; j++) {
-				skb_frag_t *frag = &xdptxdf.sinfo->frags[j];
-
-				dma_arr[j] = dma_map_single(sq->pdev, skb_frag_address(frag),
-							    skb_frag_size(frag), DMA_TO_DEVICE);
-
-				if (!dma_mapping_error(sq->pdev, dma_arr[j]))
-					continue;
-				/* mapping error */
-				while (--j >= 0)
-					dma_unmap_single(sq->pdev, dma_arr[j],
-							 skb_frag_size(&xdptxdf.sinfo->frags[j]),
-							 DMA_TO_DEVICE);
-				goto out;
-			}
-		}
-
-		ret = INDIRECT_CALL_2(sq->xmit_xdp_frame, mlx5e_xmit_xdp_frame_mpwqe,
-				      mlx5e_xmit_xdp_frame, sq, xdptxd, 0, NULL);
-		if (unlikely(!ret)) {
-			int j;
-
-			dma_unmap_single(sq->pdev, xdptxd->dma_addr,
-					 xdptxd->len, DMA_TO_DEVICE);
-			if (!xdptxd->has_frags)
-				break;
-			for (j = 0; j < xdptxdf.sinfo->nr_frags; j++)
-				dma_unmap_single(sq->pdev, dma_arr[j],
-						 skb_frag_size(&xdptxdf.sinfo->frags[j]),
-						 DMA_TO_DEVICE);
-			break;
-		}
-
-		/* xmit_mode == MLX5E_XDP_XMIT_MODE_FRAME */
-		mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
-				     (union mlx5e_xdp_info) { .mode = MLX5E_XDP_XMIT_MODE_FRAME });
-		mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
-				     (union mlx5e_xdp_info) { .frame.xdpf = xdpf });
-		mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
-				     (union mlx5e_xdp_info) { .frame.dma_addr = xdptxd->dma_addr });
-		if (xdptxd->has_frags) {
-			int j;
-
-			for (j = 0; j < xdptxdf.sinfo->nr_frags; j++)
-				mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
-						     (union mlx5e_xdp_info)
-						     { .frame.dma_addr = dma_arr[j] });
-		}
 		nxmit++;
 	}
 
-out:
 	if (sq->mpwqe.wqe)
 		mlx5e_xdp_mpwqe_complete(sq);
 
