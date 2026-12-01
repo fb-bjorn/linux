@@ -25,6 +25,8 @@
 #define DEFAULT_UMEM_BUFFERS		(DEFAULT_PKT_CNT / 4)
 #define HUGEPAGE_SIZE			(2 * 1024 * 1024)
 #define MIN_PKT_SIZE			min_pkt_size
+/* Offset of an empty TX head in its chunk, past its metadata */
+#define TX_HEAD_OFFSET			256
 #define MAX_ETH_PKT_SIZE		1518
 #define MAX_INTERFACE_NAME_CHARS	16
 #define MAX_TEST_NAME_SIZE		48
@@ -38,6 +40,8 @@ extern bool opt_verbose;
 extern int min_pkt_size;
 /* XDP_UMEM_EXPLICIT_RETURN: the device lays out RX buffers in UMEM chunks */
 extern bool opt_explicit_return;
+/* The TX endpoint transmits from a UMEM with XDP_UMEM_EXPLICIT_RETURN */
+extern bool opt_tx_explicit_return;
 extern u64 drv_rx_descs, drv_rx_shared, drv_rx_empty_heads;
 extern u64 drv_rx_empty_heads_freed;
 extern u32 drv_rx_headroom, opt_headroom;
@@ -123,6 +127,7 @@ struct xsk_umem_info {
 	u32 frame_size;
 	u32 fill_size;
 	u32 comp_size;
+	u32 tx_metadata_len;
 	bool unaligned_mode;
 };
 
@@ -303,6 +308,8 @@ int testapp_unaligned_inv_desc_4001_frame(struct test_spec *test);
 int testapp_unaligned_inv_desc_mb(struct test_spec *test);
 int testapp_xdp_drop(struct test_spec *test);
 int testapp_xdp_metadata(struct test_spec *test);
+int testapp_empty_head(struct test_spec *test);
+int testapp_empty_head_meta(struct test_spec *test);
 int testapp_xdp_metadata_mb(struct test_spec *test);
 int testapp_xdp_prog_cleanup(struct test_spec *test);
 int testapp_xdp_shared_umem(struct test_spec *test);
@@ -360,6 +367,9 @@ static const struct test_spec hw_tx_tests[] = {
 	 .test_func = testapp_unaligned_inv_desc_4001_frame},
 	{.name = "UNALIGNED_INV_DESC_MULTI_BUFF", .test_func = testapp_unaligned_inv_desc_mb},
 	{.name = "HW_SW_MIN_RING_SIZE", .test_func = testapp_hw_sw_min_ring_size},
+	{.name = "TX_EMPTY_HEAD", .test_func = testapp_empty_head},
+	{.name = "TX_EMPTY_HEAD_METADATA",
+	 .test_func = testapp_empty_head_meta},
 };
 
 static const struct test_spec generic_tests[] = {

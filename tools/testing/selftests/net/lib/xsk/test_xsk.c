@@ -56,9 +56,14 @@ static u32 thread_tmout = THREAD_TMOUT;
 bool opt_verbose;
 int min_pkt_size;
 bool opt_explicit_return;
+bool opt_tx_explicit_return;
 /* RX descriptors, and those whose chunk an earlier one of the batch holds */
 u64 drv_rx_descs, drv_rx_shared, drv_rx_empty_heads;
 u64 drv_rx_empty_heads_freed;
+/* Empty TX heads whose metadata asked for a timestamp; those that got one,
+ * and those that did not in zero copy, where the driver may not stamp
+ */
+static u64 tx_meta_heads, tx_meta_stamped, tx_meta_zc_unstamped;
 /* Least headroom seen in front of a packet, and what the device leaves */
 u32 drv_rx_headroom = UINT_MAX, opt_headroom;
 /* An explicit-return bind of a receiving socket worked in this run */
@@ -252,6 +257,13 @@ static u64 umem_size(struct xsk_umem_info *umem)
 	return umem->num_frames * umem->frame_size;
 }
 
+/* Only the receiving UMEM has explicit return, or with -X the sending one */
+static bool explicit_return_ifobj(struct ifobject *ifobj)
+{
+	return (opt_explicit_return && ifobj->rx_on) ||
+	       (opt_tx_explicit_return && ifobj->tx_on);
+}
+
 int xsk_configure_umem(struct ifobject *ifobj, struct xsk_umem_info *umem, void *buffer,
 			      u64 size)
 {
@@ -272,9 +284,12 @@ int xsk_configure_umem(struct ifobject *ifobj, struct xsk_umem_info *umem, void 
 
 	if (umem->unaligned_mode)
 		cfg.flags |= XDP_UMEM_UNALIGNED_CHUNK_FLAG;
-	/* Only the receiving UMEM has explicit return */
-	if (opt_explicit_return && ifobj->rx_on)
+	if (explicit_return_ifobj(ifobj))
 		cfg.flags |= XDP_UMEM_EXPLICIT_RETURN;
+	if (umem->tx_metadata_len) {
+		cfg.flags |= XDP_UMEM_TX_METADATA_LEN;
+		cfg.tx_metadata_len = umem->tx_metadata_len;
+	}
 
 	ret = xsk_umem__create(&umem->umem, buffer, size,
 			       &umem->fq, &umem->cq, &cfg);
@@ -342,7 +357,8 @@ int xsk_configure_socket(struct xsk_socket_info *xsk, struct xsk_umem_info *umem
 	 * XDP_UMEM_EXPLICIT_RETURN
 	 */
 	if (ifobject->mtu > MAX_ETH_PKT_SIZE ||
-	    (opt_explicit_return && ifobj_has_cap(ifobject, XSK_CAP_MBUF)))
+	    (explicit_return_ifobj(ifobject) &&
+	     ifobj_has_cap(ifobject, XSK_CAP_MBUF)))
 		cfg.bind_flags |= XDP_USE_SG;
 	if (umem->comp_size)
 		cfg.tx_size = umem->comp_size;
@@ -403,7 +419,7 @@ static void __test_spec_init(struct test_spec *test, struct ifobject *ifobj_tx,
 		ifobj->xsk->umem->num_frames = DEFAULT_UMEM_BUFFERS;
 		ifobj->xsk->umem->frame_size = XSK_UMEM__DEFAULT_FRAME_SIZE;
 		/* Explicit return takes page-sized chunks */
-		if (opt_explicit_return)
+		if (opt_explicit_return || opt_tx_explicit_return)
 			ifobj->xsk->umem->frame_size = getpagesize();
 	}
 
@@ -445,7 +461,8 @@ void test_init(struct test_spec *test, struct ifobject *ifobj_tx,
 		 */
 		if (mode == TEST_MODE_ZC)
 			ifobj->bind_flags |= XDP_ZEROCOPY;
-		else if (!opt_explicit_return || ifobj == ifobj_tx)
+		else if ((!opt_explicit_return || ifobj == ifobj_tx) &&
+			 (!opt_tx_explicit_return || ifobj == ifobj_rx))
 			ifobj->bind_flags |= XDP_COPY;
 	}
 
@@ -1209,6 +1226,61 @@ int kick_rx(struct xsk_socket_info *xsk)
 	return TEST_PASS;
 }
 
+static bool xsk_is_zc(struct xsk_socket_info *xsk)
+{
+	struct xdp_options opts = {};
+	socklen_t len = sizeof(opts);
+
+	if (getsockopt(xsk_socket__fd(xsk->xsk), SOL_XDP, XDP_OPTIONS, &opts,
+		       &len))
+		return false;
+	return opts.flags & XDP_OPTIONS_ZEROCOPY;
+}
+
+/* An empty TX head sits at TX_HEAD_OFFSET in its chunk. Its metadata asked
+ * for a timestamp, which the kernel writes before the head completes.
+ */
+static int complete_tx_meta(struct xsk_socket_info *xsk, u32 idx, u32 rcvd)
+{
+	struct xsk_umem_info *umem = xsk->umem;
+	struct xsk_tx_metadata *meta;
+	u32 i;
+
+	for (i = 0; i < rcvd; i++) {
+		u64 addr = *xsk_ring_cons__comp_addr(&umem->cq, idx + i);
+
+		if (addr % umem->frame_size != TX_HEAD_OFFSET)
+			continue;
+		meta = xsk_umem__get_data(umem->buffer, addr) -
+		       umem->tx_metadata_len;
+		if (!(meta->flags & XDP_TXMD_FLAGS_TIMESTAMP))
+			continue;
+		meta->flags = 0;
+		if (meta->completion.tx_timestamp) {
+			tx_meta_stamped++;
+		} else if (xsk_is_zc(xsk)) {
+			tx_meta_zc_unstamped++;
+		} else {
+			ksft_print_msg("[%s] empty head %llx completed without a timestamp\n",
+				       __func__, (unsigned long long)addr);
+			return TEST_FAILURE;
+		}
+	}
+
+	return 0;
+}
+
+/* The metadata in front of @addr asks for a TX timestamp */
+static void tx_meta_request(struct xsk_umem_info *umem, u64 addr)
+{
+	struct xsk_tx_metadata *meta;
+
+	meta = xsk_umem__get_data(umem->buffer, addr) - umem->tx_metadata_len;
+	memset(meta, 0, umem->tx_metadata_len);
+	meta->flags = XDP_TXMD_FLAGS_TIMESTAMP;
+	tx_meta_heads++;
+}
+
 static int complete_pkts(struct xsk_socket_info *xsk, int batch_size)
 {
 	unsigned int rcvd;
@@ -1231,6 +1303,10 @@ static int complete_pkts(struct xsk_socket_info *xsk, int batch_size)
 				       (unsigned long long)addr);
 			return TEST_FAILURE;
 		}
+
+		if (xsk->umem->tx_metadata_len &&
+		    complete_tx_meta(xsk, idx, rcvd))
+			return TEST_FAILURE;
 
 		xsk_ring_cons__release(&xsk->umem->cq, rcvd);
 		xsk->outstanding_tx -= rcvd;
@@ -1655,6 +1731,9 @@ static int __send_pkts(struct ifobject *ifobject, struct xsk_socket_info *xsk,
 			if (pkt->valid)
 				pkt_generate(xsk, umem, tx_desc->addr, tx_desc->len, total_len,
 					     pkt->pkt_nb, bytes_written);
+			if (tx_desc->options & XDP_TX_METADATA &&
+			    umem->tx_metadata_len)
+				tx_meta_request(umem, tx_desc->addr);
 			bytes_written += tx_desc->len;
 
 			print_verbose("Tx addr: %llx len: %u options: %u pkt_nb: %u\n",
@@ -2124,8 +2203,8 @@ static int thread_common_ops(struct test_spec *test, struct ifobject *ifobject)
 	if (ret) {
 		munmap(bufs, mmap_sz);
 		/* A kernel without explicit return refuses the UMEM flag */
-		if (ret == -EINVAL && opt_explicit_return &&
-		    ifobject->rx_on && !explicit_return_bound) {
+		if (ret == -EINVAL && explicit_return_ifobj(ifobject) &&
+		    !explicit_return_bound) {
 			ksft_print_msg("No explicit return in the kernel?\n");
 			return TEST_SKIP;
 		}
@@ -2147,7 +2226,7 @@ static int thread_common_ops(struct test_spec *test, struct ifobject *ifobject)
 
 	ret = xsk_configure(test, ifobject, umem);
 	/* The queue's page pool may need more chunks than the UMEM has */
-	if (ret == -ENOSPC && opt_explicit_return && ifobject->rx_on) {
+	if (ret == -ENOSPC && explicit_return_ifobj(ifobject)) {
 		ksft_print_msg("%llu chunks are too few for the device\n",
 			       (unsigned long long)umem_sz / umem->frame_size);
 		return TEST_SKIP;
@@ -2155,14 +2234,14 @@ static int thread_common_ops(struct test_spec *test, struct ifobject *ifobject)
 	/* Without CAP_NET_ADMIN, or on a device that cannot take it. Once a
 	 * receiving bind worked, the device can, and a refusal is a failure.
 	 */
-	if ((ret == -EOPNOTSUPP || ret == -EPERM) && opt_explicit_return &&
-	    ifobject->rx_on && !explicit_return_bound) {
+	if ((ret == -EOPNOTSUPP || ret == -EPERM) &&
+	    explicit_return_ifobj(ifobject) && !explicit_return_bound) {
 		ksft_print_msg("Bind failed: %s\n", strerror(-ret));
 		return TEST_SKIP;
 	}
 	if (ret)
 		return ret;
-	if (opt_explicit_return && ifobject->rx_on)
+	if (explicit_return_ifobj(ifobject))
 		explicit_return_bound = true;
 
 	if (!ifobject->rx_on)
@@ -2279,6 +2358,9 @@ int worker_testapp_validate_tx(struct test_spec *test)
 	 */
 	if (test->current_step == 1) {
 		err = thread_common_ops(test, ifobject);
+		/* With -X, a bind the device cannot take is a skip */
+		if (err == TEST_SKIP)
+			return err;
 		if (err) {
 			ksft_print_msg("TX endpoint setup failed at step %u: %d\n",
 				       test->current_step, err);
@@ -2365,6 +2447,28 @@ static int xsk_reattach_xdp(struct ifobject *ifobj, struct bpf_program *xdp_prog
 	enum test_mode prev_mode = ifobj->mode;
 	int err;
 
+	/* A TX endpoint with -X receives nothing, and its bind needs only some
+	 * native program. An RX endpoint on the same device may attach its own
+	 * at the same time, so never detach or replace one.
+	 */
+	if (opt_tx_explicit_return && !ifobj->rx_on && mode == TEST_MODE_DRV) {
+		ifobj->mode = mode;
+		if (ifobj->xdp_prog)
+			return 0;
+		err = xsk_attach_xdp_program(xdp_prog, ifobj->ifindex,
+					     XDP_FLAGS_DRV_MODE |
+					     XDP_FLAGS_UPDATE_IF_NOEXIST);
+		if (err == -EBUSY)
+			return 0;
+		if (err) {
+			ksft_print_msg("Error attaching XDP program\n");
+			return err;
+		}
+		ifobj->xdp_prog = xdp_prog;
+		ifobj->xskmap = xskmap;
+		return 0;
+	}
+
 	xsk_detach_xdp_program(ifobj->ifindex, mode_to_xdp_flags(ifobj->mode));
 	err = xsk_attach_xdp_program(xdp_prog, ifobj->ifindex, mode_to_xdp_flags(mode));
 	if (err) {
@@ -2389,11 +2493,13 @@ static int xsk_reattach_xdp(struct ifobject *ifobj, struct bpf_program *xdp_prog
 }
 
 /* An endpoint that only transmits needs XDP only in zero-copy mode, where a
- * driver can require it for TX wakeups.
+ * driver can require it for TX wakeups, and with -X, where it binds the
+ * queue's memory provider.
  */
 static bool xdp_prog_needed(struct test_spec *test, struct ifobject *ifobj)
 {
-	return ifobj->rx_on || test->mode == TEST_MODE_ZC;
+	return ifobj->rx_on || test->mode == TEST_MODE_ZC ||
+	       opt_tx_explicit_return;
 }
 
 static int xsk_attach_xdp_progs(struct test_spec *test, struct ifobject *ifobj_rx,
@@ -2454,8 +2560,8 @@ static bool explicit_return_umem_ok(struct ifobject *ifobj)
 {
 	struct xsk_umem_info *umem = ifobj->xsk->umem;
 
-	/* A TX UMEM of its own has no explicit return */
-	if (!ifobj->rx_on)
+	/* A TX UMEM of its own has no explicit return without -X */
+	if (!ifobj->rx_on && !opt_tx_explicit_return)
 		return true;
 	return umem->frame_size == getpagesize() && !umem->frame_headroom &&
 	       !umem->unaligned_mode;
@@ -2467,10 +2573,10 @@ static int __testapp_validate_traffic(struct test_spec *test, struct ifobject *i
 	u32 mbuf_cap;
 	int err;
 
-	if (opt_explicit_return &&
+	if ((opt_explicit_return || opt_tx_explicit_return) &&
 	    (!explicit_return_umem_ok(ifobj1) ||
 	     (ifobj2 && !explicit_return_umem_ok(ifobj2)))) {
-		ksft_print_msg("-D needs page chunks without headroom\n");
+		ksft_print_msg("-D and -X need page chunks without headroom\n");
 		return TEST_SKIP;
 	}
 
@@ -2580,8 +2686,8 @@ int testapp_bidirectional(struct test_spec *test)
 	/* The sending side binds in copy mode, and on one netdev it would
 	 * also receive on the queue of the other
 	 */
-	if (opt_explicit_return) {
-		ksft_print_msg("-D: no copy mode, one receiver per queue\n");
+	if (opt_explicit_return || opt_tx_explicit_return) {
+		ksft_print_msg("-D and -X: no copy mode, one receiver per queue\n");
 		return TEST_SKIP;
 	}
 
@@ -2851,6 +2957,92 @@ int testapp_invalid_desc_mb(struct test_spec *test)
 	if (pkt_stream_generate_custom(test, pkts, ARRAY_SIZE(pkts)))
 		return TEST_FAILURE;
 	return testapp_validate_traffic(test);
+}
+
+/* An empty head carries no bytes and starts a packet on TX with explicit
+ * return. Elsewhere, and on other UMEMs, a length of zero is
+ * invalid, and its packet completes unsent.
+ */
+int testapp_empty_head(struct test_spec *test)
+{
+	bool drv = opt_tx_explicit_return;
+	struct pkt pkts[] = {
+		/* Valid packet for synch to start with */
+		{0, MIN_PKT_SIZE, 0, true, 0},
+		/* An empty head, then the data */
+		{TX_HEAD_OFFSET, 0, 0, drv, XDP_PKT_CONTD},
+		{0, MIN_PKT_SIZE, 0, drv, 0},
+		/* A lone descriptor of length zero */
+		{0, 0, 0, false, 0},
+		/* An empty head after an empty head */
+		{TX_HEAD_OFFSET, 0, 0, false, XDP_PKT_CONTD},
+		{TX_HEAD_OFFSET, 0, 0, false, XDP_PKT_CONTD},
+		{0, MIN_PKT_SIZE, 0, false, 0},
+		/* A length of zero within a packet */
+		{0, MIN_PKT_SIZE, 0, false, XDP_PKT_CONTD},
+		{TX_HEAD_OFFSET, 0, 0, false, XDP_PKT_CONTD},
+		{0, MIN_PKT_SIZE, 0, false, 0},
+		/* A length of zero at the end of a packet */
+		{0, MIN_PKT_SIZE, 0, false, XDP_PKT_CONTD},
+		{TX_HEAD_OFFSET, 0, 0, false, 0},
+		/* XDP_RX_CHUNK_RETURNED belongs to RX */
+		{TX_HEAD_OFFSET, 0, 0, false,
+		 XDP_PKT_CONTD | XDP_RX_CHUNK_RETURNED},
+		{0, MIN_PKT_SIZE, 0, false, 0},
+		/* An empty head, then the data */
+		{TX_HEAD_OFFSET, 0, 0, drv, XDP_PKT_CONTD},
+		{0, MIN_PKT_SIZE, 0, drv, 0},
+		/* Valid packet for synch so that something is received */
+		{0, MIN_PKT_SIZE, 0, true, 0}};
+
+	if (pkt_stream_generate_custom(test, pkts, ARRAY_SIZE(pkts)))
+		return TEST_FAILURE;
+	return testapp_validate_traffic(test);
+}
+
+/* The metadata in front of an empty head applies to its packet: each asks
+ * for a TX timestamp, which comes back in the metadata on completion
+ */
+int testapp_empty_head_meta(struct test_spec *test)
+{
+	struct xsk_umem_info *umem = test->ifobj_tx->xsk->umem;
+	struct pkt pkts[] = {
+		{0, MIN_PKT_SIZE, 0, true, 0},
+		{TX_HEAD_OFFSET, 0, 0, true, XDP_PKT_CONTD | XDP_TX_METADATA},
+		{0, MIN_PKT_SIZE, 0, true, 0},
+		/* Without XDP_TX_METADATA the head changes nothing */
+		{TX_HEAD_OFFSET, 0, 0, true, XDP_PKT_CONTD},
+		{0, MIN_PKT_SIZE, 0, true, 0},
+		{TX_HEAD_OFFSET, 0, 0, true, XDP_PKT_CONTD | XDP_TX_METADATA},
+		{0, 1000, 0, true, 0},
+		{0, MIN_PKT_SIZE, 0, true, 0}};
+	int ret;
+
+	if (!opt_tx_explicit_return) {
+		ksft_print_msg("Empty heads with metadata need -X\n");
+		return TEST_SKIP;
+	}
+
+	umem->tx_metadata_len = sizeof(struct xsk_tx_metadata);
+	tx_meta_heads = 0;
+	tx_meta_stamped = 0;
+	tx_meta_zc_unstamped = 0;
+	if (pkt_stream_generate_custom(test, pkts, ARRAY_SIZE(pkts)))
+		return TEST_FAILURE;
+	ret = testapp_validate_traffic(test);
+	umem->tx_metadata_len = 0;
+	/* The sender counts the heads */
+	if (ret != TEST_PASS || !ifobj_is_local(test->ifobj_tx))
+		return ret;
+
+	ksft_print_msg("empty heads with metadata: sent %llu, stamped %llu, not stamped in zero copy %llu\n",
+		       (unsigned long long)tx_meta_heads,
+		       (unsigned long long)tx_meta_stamped,
+		       (unsigned long long)tx_meta_zc_unstamped);
+	if (!tx_meta_heads ||
+	    tx_meta_stamped + tx_meta_zc_unstamped != tx_meta_heads)
+		return TEST_FAILURE;
+	return TEST_PASS;
 }
 
 int testapp_invalid_desc(struct test_spec *test)

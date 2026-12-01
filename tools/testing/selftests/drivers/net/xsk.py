@@ -38,7 +38,9 @@ With NETIF, each case that tests the rx role also runs with the local
 endpoint receiving in drv mode with explicit chunk return
 (XDP_UMEM_EXPLICIT_RETURN), e.g. test_xsk.er_SEND_RECEIVE. Both endpoints
 take -D, as the sender paces for it. They skip the case if NETIF cannot back
-the queue with an XDP-only memory provider.
+the queue with an XDP-only memory provider. Likewise, each case that tests
+the tx role runs with the local endpoint transmitting from a UMEM with
+explicit return, e.g. test_xsk.er_tx_SEND_RECEIVE, with -X on both.
 
 The UNALIGNED cases need 32 huge pages of 2 MiB on both hosts, and are
 expected failures without them.
@@ -145,6 +147,9 @@ def _get_cases(cfg):
         if "rx" in roles.split():
             case = Case("er", "rx", int(test_id), name)
             ret.append(KsftNamedVariant(f"er_{name}", case))
+        if "tx" in roles.split():
+            case = Case("er", "tx", int(test_id), name)
+            ret.append(KsftNamedVariant(f"er_tx_{name}", case))
     return ret
 
 
@@ -406,7 +411,8 @@ def _test(cfg, case, busy_poll):
             "--udp-port", str(udp_port),
             "--max-frags", str(max_frags),
             "--timeout", str(xsk_timeout),
-            *(["-D"] if case.mode == "er" else [])]
+            *(["-D" if case.direction == "rx" else "-X"]
+              if case.mode == "er" else [])]
     local = ["timeout", "-k", "5", str(timeout), str(cfg.bin_local),
              "-i", cfg.ifname,
              "--queue", str(queue),

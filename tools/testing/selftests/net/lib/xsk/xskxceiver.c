@@ -159,6 +159,7 @@ static struct option long_options[] = {
 	{"max-frags", required_argument, 0, OPT_MAX_FRAGS},
 	{"timeout", required_argument, 0, OPT_TIMEOUT},
 	{"explicit-return", no_argument, 0, 'D'},
+	{"tx-explicit-return", no_argument, 0, 'X'},
 	{"headroom", required_argument, 0, 'H'},
 	{"help", no_argument, 0, 'h'},
 	{0, 0, 0, 0}
@@ -192,6 +193,8 @@ static void print_usage(char **argv)
 		"                       mode); both endpoints take it\n"
 		"  -H, --headroom BYTES Least headroom the device leaves in front of a\n"
 		"                       packet, with -D\n"
+		"  -X, --tx-explicit-return The TX endpoint transmits from a UMEM with\n"
+		"                       explicit return (drv mode); both endpoints take it\n"
 		"  -h, --help           Display this help and exit\n";
 
 	ksft_print_msg(str, basename(argv[0]));
@@ -261,7 +264,7 @@ static void parse_command_line(struct ifobject *ifobj_tx, struct ifobject *ifobj
 	opterr = 0;
 
 	for (;;) {
-		c = getopt_long(argc, argv, "i:vbm:lt:e:p:P:DH:", long_options,
+		c = getopt_long(argc, argv, "i:vbm:lt:e:p:P:DH:X", long_options,
 				&option_index);
 		if (c == -1)
 			break;
@@ -358,6 +361,9 @@ static void parse_command_line(struct ifobject *ifobj_tx, struct ifobject *ifobj
 		case 'D':
 			opt_explicit_return = true;
 			break;
+		case 'X':
+			opt_tx_explicit_return = true;
+			break;
 		case 'H':
 			errno = 0;
 			val = strtoul(optarg, &end, 0);
@@ -387,6 +393,9 @@ static void parse_command_line(struct ifobject *ifobj_tx, struct ifobject *ifobj
 	 * The sending endpoint takes -D to send as the case needs it.
 	 */
 	if (opt_explicit_return && opt_endpoint_role == XSK_ENDPOINT_RX &&
+	    opt_mode != TEST_MODE_DRV)
+		print_usage(argv);
+	if (opt_tx_explicit_return && opt_endpoint_role == XSK_ENDPOINT_TX &&
 	    opt_mode != TEST_MODE_DRV)
 		print_usage(argv);
 }
