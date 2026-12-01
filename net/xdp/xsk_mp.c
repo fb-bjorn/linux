@@ -51,6 +51,8 @@
  * buffers into a drop.
  */
 
+#include <linux/irq.h>
+#include <linux/irq_work.h>
 #include <linux/nospec.h>
 #include <net/netdev_queues.h>
 #include <net/netdev_rx_queue.h>
@@ -111,6 +113,9 @@ struct xsk_mp {
 	 */
 	struct llist_node *nodes;
 	struct llist_head released;
+	/* Schedules kick_napi on the CPU of its IRQ, see xsk_mp_wakeup() */
+	struct irq_work kick_work;
+	struct napi_struct *kick_napi;
 };
 
 static void xsk_mp_free(struct xsk_mp *mp)
@@ -118,6 +123,14 @@ static void xsk_mp_free(struct xsk_mp *mp)
 	kvfree(mp->nodes);
 	kvfree(mp->area.niovs);
 	kfree(mp);
+}
+
+/* Hard IRQ context, as the IRQ of the NAPI would be */
+static void xsk_mp_kick_work(struct irq_work *work)
+{
+	struct xsk_mp *mp = container_of(work, struct xsk_mp, kick_work);
+
+	__napi_schedule_irqoff(READ_ONCE(mp->kick_napi));
 }
 
 static void xsk_mp_put(struct xsk_mp *mp)
@@ -472,10 +485,11 @@ static void xsk_mp_stop(struct xsk_mp *mp)
 	 * provider to leave, see xsk_mp_release()
 	 */
 	WRITE_ONCE(mp->xs, NULL);
-	/* Wait for wakeups that found the provider or the queue, and for
-	 * hand-offs that found the socket
+	/* Wait for wakeups that found the provider or the queue, for the
+	 * NAPI they schedule, and for hand-offs that found the socket
 	 */
 	synchronize_net();
+	irq_work_sync(&mp->kick_work);
 	if (fq)
 		xp_dma_unmap(mp->pool, XSK_MP_DMA_ATTR);
 }
@@ -533,6 +547,7 @@ static struct xsk_mp *xsk_mp_create(struct xsk_buff_pool *pool,
 	mp->pool = pool;
 	mp->fq = pool->fq;
 	init_llist_head(&mp->released);
+	mp->kick_work = IRQ_WORK_INIT_HARD(xsk_mp_kick_work);
 	refcount_set(&mp->refs, 1);
 
 	/* Chunks are pages, see XDP_UMEM_EXPLICIT_RETURN */
@@ -703,6 +718,30 @@ void xsk_mp_unbind(struct xsk_buff_pool *pool)
 	xsk_mp_detach(pool);
 }
 
+/* The CPU that the IRQ of @napi goes to, or -1 to schedule it here. A NAPI
+ * that keeps polling stays on the CPU that scheduled it, so one scheduled
+ * by a wakeup on the CPU of the application would share that CPU with it
+ * for as long as packets come. A threaded NAPI runs where its thread runs.
+ */
+static int xsk_mp_napi_cpu(struct napi_struct *napi)
+{
+	const struct cpumask *mask;
+	struct irq_data *d;
+	int irq, cpu;
+
+	irq = READ_ONCE(napi->irq);
+	if (irq <= 0 || test_bit(NAPI_STATE_THREADED, &napi->state))
+		return -1;
+	d = irq_get_irq_data(irq);
+	if (!d)
+		return -1;
+	mask = irq_data_get_effective_affinity_mask(d);
+	if (cpumask_test_cpu(smp_processor_id(), mask))
+		return -1;
+	cpu = cpumask_first_and(mask, cpu_online_mask);
+	return cpu < nr_cpu_ids ? cpu : -1;
+}
+
 /* Schedules the queue NAPI, which refills from FILL. If the NAPI runs,
  * NAPI_STATE_MISSED makes it poll again. Returned chunks need no wakeup, as
  * their owner posts them as it lets go of them.
@@ -713,18 +752,37 @@ int xsk_mp_wakeup(struct xsk_mp *mp)
 {
 	struct netdev_rx_queue *rxq;
 	struct napi_struct *napi;
+	int cpu;
 
 	/* See &netdev_rx_queue.napi */
 	rcu_read_lock();
 	rxq = READ_ONCE(mp->rxq);
 	napi = rxq ? READ_ONCE(rxq->napi) : NULL;
-	if (napi) {
-		local_bh_disable();
-		napi_schedule(napi);
-		local_bh_enable();
+	if (!napi) {
+		rcu_read_unlock();
+		return -ENETDOWN;
 	}
+
+	local_bh_disable();
+	if (napi_schedule_prep(napi)) {
+		/* NAPI_STATE_SCHED, which this wakeup owns, keeps the NAPI
+		 * from going away until it ran, see napi_disable(), and the
+		 * work from being pending: its wakeup owned SCHED too. Its
+		 * CPU must stay online until it is queued, also on RT.
+		 */
+		preempt_disable();
+		cpu = xsk_mp_napi_cpu(napi);
+		if (cpu < 0) {
+			__napi_schedule(napi);
+		} else {
+			WRITE_ONCE(mp->kick_napi, napi);
+			irq_work_queue_on(&mp->kick_work, cpu);
+		}
+		preempt_enable();
+	}
+	local_bh_enable();
 	rcu_read_unlock();
-	return napi ? 0 : -ENETDOWN;
+	return 0;
 }
 
 /* The net_iov of @netmem if it is one of ours; tells by its address */
