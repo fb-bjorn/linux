@@ -742,7 +742,8 @@ again:
 	goto again;
 }
 
-u32 xsk_tx_peek_release_desc_batch(struct xsk_buff_pool *pool, u32 nb_pkts)
+static struct xsk_tx_batch
+xsk_tx_read_batch(struct xsk_buff_pool *pool, u32 nb_pkts)
 {
 	struct xsk_tx_batch batch = {};
 	struct xdp_sock *xs;
@@ -765,7 +766,8 @@ u32 xsk_tx_peek_release_desc_batch(struct xsk_buff_pool *pool, u32 nb_pkts)
 
 	if (umem_shared && !(pool->umem->flags & XDP_UMEM_SG_FLAG)) {
 		rcu_read_unlock();
-		return xsk_tx_peek_release_fallback(pool, nb_pkts);
+		batch.tx_descs = xsk_tx_peek_release_fallback(pool, nb_pkts);
+		return batch;
 	}
 
 	/* This is the backpressure mechanism for the Tx path. Try to
@@ -787,9 +789,24 @@ u32 xsk_tx_peek_release_desc_batch(struct xsk_buff_pool *pool, u32 nb_pkts)
 
 out:
 	rcu_read_unlock();
-	return batch.tx_descs;
+	return batch;
+}
+
+u32 xsk_tx_peek_release_desc_batch(struct xsk_buff_pool *pool, u32 nb_pkts)
+{
+	return xsk_tx_read_batch(pool, nb_pkts).tx_descs;
 }
 EXPORT_SYMBOL(xsk_tx_peek_release_desc_batch);
+
+/* Count reclaimed descriptors towards the driver's poll budget. */
+u32 xsk_tx_peek_batch(struct xsk_buff_pool *pool, u32 max, u32 *consumed)
+{
+	struct xsk_tx_batch batch = xsk_tx_read_batch(pool, max);
+
+	*consumed = xsk_tx_batch_cq_descs(&batch);
+	return batch.tx_descs;
+}
+EXPORT_SYMBOL(xsk_tx_peek_batch);
 
 static int xsk_wakeup(struct xdp_sock *xs, u8 flags)
 {
