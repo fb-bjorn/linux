@@ -419,8 +419,14 @@ static void mlx5e_xdp_mpwqe_session_start(struct mlx5e_xdpsq *sq)
 {
 	struct mlx5e_tx_mpwqe *session = &sq->mpwqe;
 	struct mlx5e_xdpsq_stats *stats = sq->stats;
+	struct xsk_buff_pool *pool = sq->xsk_pool;
 	struct mlx5e_tx_wqe *wqe;
+	bool inline_on = false;
 	u16 pi;
+
+	/* Inlining 66 B SG XSK packets cuts the number packed per WQE. */
+	if (!pool || !(pool->umem->flags & XDP_UMEM_SG_FLAG))
+		inline_on = mlx5e_xdp_get_inline_state(sq, session->inline_on);
 
 	pi = mlx5e_xdpsq_get_next_pi(sq, sq->max_sq_mpw_wqebbs);
 	wqe = MLX5E_TX_FETCH_WQE(sq, pi);
@@ -432,7 +438,7 @@ static void mlx5e_xdp_mpwqe_session_start(struct mlx5e_xdpsq *sq)
 		.ds_count = MLX5E_TX_WQE_EMPTY_DS_COUNT,
 		.ds_count_max = sq->max_sq_mpw_wqebbs * MLX5_SEND_WQEBB_NUM_DS,
 		.pkt_count = 0,
-		.inline_on = mlx5e_xdp_get_inline_state(sq, session->inline_on),
+		.inline_on = inline_on,
 	};
 
 	stats->mpwqe++;
