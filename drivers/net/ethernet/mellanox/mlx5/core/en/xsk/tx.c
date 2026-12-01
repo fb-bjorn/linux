@@ -78,8 +78,14 @@ static void mlx5e_xsk_tx_post_err(struct mlx5e_xdpsq *sq, u8 ndescs)
 	sq->doorbell_cseg = &nopwqe->ctrl;
 }
 
-static void mlx5e_xsk_tx_one(struct mlx5e_xdpsq *sq,
-			     const struct xdp_desc *desc, int check_result)
+enum mlx5e_xsk_xmit_mode {
+	MLX5E_XSK_XMIT_DEFAULT,
+	MLX5E_XSK_XMIT_SEND,
+};
+
+static __always_inline void
+mlx5e_xsk_tx_one(struct mlx5e_xdpsq *sq, const struct xdp_desc *desc,
+		 int check_result, enum mlx5e_xsk_xmit_mode mode)
 {
 	struct xsk_buff_pool *pool = sq->xsk_pool;
 	struct xsk_tx_metadata *meta;
@@ -93,9 +99,13 @@ static void mlx5e_xsk_tx_one(struct mlx5e_xdpsq *sq,
 
 	xsk_buff_raw_dma_sync_for_device(pool, xd.dma_addr, xd.len);
 
-	ret = INDIRECT_CALL_2(sq->xmit_xdp_frame, mlx5e_xmit_xdp_frame_mpwqe,
-			      mlx5e_xmit_xdp_frame, sq, &xd,
-			      check_result, &meta);
+	if (mode == MLX5E_XSK_XMIT_SEND)
+		ret = mlx5e_xmit_xsk_send(sq, &xd, &meta);
+	else
+		ret = INDIRECT_CALL_2(sq->xmit_xdp_frame,
+				      mlx5e_xmit_xdp_frame_mpwqe,
+				      mlx5e_xmit_xdp_frame, sq, &xd,
+				      check_result, &meta);
 	if (unlikely(!ret)) {
 		mlx5e_xsk_tx_post_err(sq, 1);
 		return;
@@ -154,8 +164,7 @@ static void mlx5e_xsk_tx_chain(struct mlx5e_xdpsq *sq,
 	tx.dma_arr = dma_arr;
 	meta = xsk_buff_get_metadata(pool, desc->addr, desc->options);
 
-	if (!INDIRECT_CALL_1(sq->xmit_xdp_frame, mlx5e_xmit_xdp_frame,
-			     sq, &tx.xd, 0, &meta))
+	if (!mlx5e_xmit_xsk_send(sq, &tx.xd, &meta))
 		goto post_err;
 
 	mlx5e_xsk_tx_push(sq, ndescs, meta);
@@ -170,6 +179,8 @@ static bool mlx5e_xsk_tx_sg(struct mlx5e_xdpsq *sq, unsigned int budget)
 	struct xsk_buff_pool *pool = sq->xsk_pool;
 	u32 wq_sz = mlx5_wq_cyc_get_size(&sq->wq);
 	const u32 max_segs = MLX5E_XSK_MAX_SEGS;
+	/* MPWQE metadata applies to the entire WQE. */
+	bool use_mpwqe = !xp_tx_metadata_enabled(pool);
 	u16 ds_cnt, wqebbs, stop_room;
 	bool busy = true;
 
@@ -197,17 +208,29 @@ static bool mlx5e_xsk_tx_sg(struct mlx5e_xdpsq *sq, unsigned int budget)
 
 		for (i = 0; i < ndescs;) {
 			const struct xdp_desc *desc = &pool->tx_descs[i];
+			enum mlx5e_xsk_xmit_mode mode;
+			u32 room;
 			u8 n = 1;
 
 			while (!xsk_is_eop_desc(&desc[n - 1]))
 				n++;
 
-			if (n == 1)
-				mlx5e_xsk_tx_one(sq, desc, 0);
-			else
-				mlx5e_xsk_tx_chain(sq, desc, n);
 			i += n;
+			if (n > 1) {
+				mlx5e_xsk_tx_chain(sq, desc, n);
+				continue;
+			}
+
+			/* Keep SEND room for the rest of the batch. */
+			room = sq->stop_room + (ndescs - i) * stop_room;
+			avail = wq_sz - (u16)(sq->pc - sq->cc);
+			mode = MLX5E_XSK_XMIT_SEND;
+			if (use_mpwqe && (sq->mpwqe.wqe || avail >= room))
+				mode = MLX5E_XSK_XMIT_DEFAULT;
+			mlx5e_xsk_tx_one(sq, desc, 0, mode);
 		}
+		if (sq->mpwqe.wqe)
+			mlx5e_xdp_mpwqe_complete(sq);
 		budget -= consumed;
 	}
 
@@ -245,7 +268,8 @@ bool mlx5e_xsk_tx(struct mlx5e_xdpsq *sq, unsigned int budget)
 			break;
 		}
 
-		mlx5e_xsk_tx_one(sq, &desc, check_result);
+		mlx5e_xsk_tx_one(sq, &desc, check_result,
+				 MLX5E_XSK_XMIT_DEFAULT);
 		flush = true;
 	}
 
