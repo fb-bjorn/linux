@@ -165,14 +165,25 @@ enum {
  *
  * @ndo_queue_mem_alloc: Allocate memory for an RX queue at the specified index.
  *			 The new memory is written at the specified address.
+ *			 Prepares the resources of the queue, such as its rings
+ *			 and page pools, but takes no buffers from those page
+ *			 pools, as the old queue may still run.
  *
- * @ndo_queue_mem_free:	Free memory from an RX queue.
+ * @ndo_queue_mem_free:	Free memory from an RX queue. Returns no buffers to
+ *			its page pools, which release their cached buffers as
+ *			they are destroyed.
  *
  * @ndo_queue_start:	Start an RX queue with the specified memory and at the
- *			specified index.
+ *			specified index. Fills the rings of the queue from its
+ *			page pools before its NAPI runs, or leaves the first
+ *			fill to that NAPI. A failed start leaves the queue
+ *			stopped, so that its memory can be freed.
  *
  * @ndo_queue_stop:	Stop the RX queue at the specified index. The stopped
  *			queue's memory is written at the specified address.
+ *			Returns the buffers of the queue to its page pools once
+ *			its NAPI, its DMA and any refill work have stopped, and
+ *			leaves rings that a start fills again.
  *
  * @ndo_queue_get_dma_dev: Get dma device for zero-copy operations to be used
  *			   for this queue. Return NULL on error.
@@ -198,6 +209,17 @@ enum {
  *			on failure.
  *
  * @supported_params:	Bitmask of supported parameters, see QCFG_*.
+ *
+ * In these ops, the driver fills and drains the rings of a queue only
+ * while the NAPI of that queue cannot use them, whether through the old
+ * page pools or the new ones. Other orders than the one above are fine if
+ * they keep this. While a queue runs, its NAPI refills and recycles as
+ * usual.
+ *
+ * This orders the driver against its NAPI, not every memory provider
+ * callback. Buffers that left the driver, as in skbs, may come back from
+ * any context, and destroying a page pool releases its cached buffers to
+ * the provider from any context.
  *
  * Note that @ndo_queue_mem_alloc and @ndo_queue_mem_free may be called while
  * the interface is closed. @ndo_queue_start and @ndo_queue_stop will only
