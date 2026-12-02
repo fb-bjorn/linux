@@ -401,6 +401,10 @@ struct netdev_queue_mgmt_ops
 All queue management callbacks are invoked while holding the netdev instance
 lock. ``rtnl_lock`` may or may not be held.
 
+When these callbacks fill and drain the rings of a queue, and how that is
+ordered against the NAPI of the queue, is described with struct
+netdev_queue_mgmt_ops in ``include/net/netdev_queues.h``.
+
 Note that supporting struct netdev_queue_mgmt_ops automatically enables
 "ops locking".
 
