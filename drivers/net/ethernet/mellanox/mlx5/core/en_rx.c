@@ -1744,6 +1744,26 @@ static void mlx5e_handle_rx_err_cqe(struct mlx5e_rq *rq, struct mlx5_cqe64 *cqe)
 	rq->stats->wqe_err++;
 }
 
+#define MLX5E_XSK_PREFETCH_AHEAD 4
+
+static void mlx5e_prefetch_xsk_head(struct mlx5e_rq *rq)
+{
+	struct mlx5_wq_cyc *wq = &rq->wqe.wq;
+	struct xdp_buff *xdp;
+	u16 ix;
+
+	if (!rq->xsk_pool || rq->wqe.info.num_frags == 1 ||
+	    wq->cur_sz <= MLX5E_XSK_PREFETCH_AHEAD ||
+	    dma_dev_need_sync(rq->pdev))
+		return;
+
+	/* Only look at a posted slot on a coherent DMA device. */
+	ix = mlx5_wq_cyc_get_tail(wq) + MLX5E_XSK_PREFETCH_AHEAD;
+	ix = mlx5_wq_cyc_ctr2ix(wq, ix);
+	xdp = *get_frag(rq, ix)->xskp;
+	prefetchw(xdp->data_hard_start + XDP_PACKET_HEADROOM);
+}
+
 static void mlx5e_handle_rx_cqe(struct mlx5e_rq *rq, struct mlx5_cqe64 *cqe)
 {
 	struct mlx5_wq_cyc *wq = &rq->wqe.wq;
@@ -1752,6 +1772,7 @@ static void mlx5e_handle_rx_cqe(struct mlx5e_rq *rq, struct mlx5_cqe64 *cqe)
 	u32 cqe_bcnt;
 	u16 ci;
 
+	mlx5e_prefetch_xsk_head(rq);
 	ci       = mlx5_wq_cyc_ctr2ix(wq, be16_to_cpu(cqe->wqe_counter));
 	wi       = get_frag(rq, ci);
 	cqe_bcnt = be32_to_cpu(cqe->byte_cnt);
