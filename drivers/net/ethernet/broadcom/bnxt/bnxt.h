@@ -1258,6 +1258,10 @@ struct bnxt_napi {
 #define BNXT_NAPI_FLAG_XDP	0x1
 
 	bool			in_reset;
+	/* The queue API stopped the RX queue, and its NAPI is disabled */
+	u8			rxq_stopped;
+	/* The last start of the RX queue failed */
+	u8			rxq_start_failed;
 };
 
 /* "TxRx", 2 hypens, plus maximum integer */

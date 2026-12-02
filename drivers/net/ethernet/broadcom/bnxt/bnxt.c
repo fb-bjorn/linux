@@ -4455,6 +4455,9 @@ static void bnxt_reset_rx_ring_struct(struct bnxt *bp,
 	rxr->head_pool->p.napi = NULL;
 	rxr->head_pool = NULL;
 	memset(&rxr->xdp_rxq, 0, sizeof(struct xdp_rxq_info));
+	rxr->rx_agg_bmap = NULL;
+	rxr->rx_tpa = NULL;
+	rxr->rx_tpa_idx_map = NULL;
 
 	ring = &rxr->rx_ring_struct;
 	rmem = &ring->ring_mem;
@@ -7701,6 +7704,11 @@ static void bnxt_hwrm_tx_ring_free(struct bnxt *bp,
 	if (ring->fw_ring_id == INVALID_HW_RING_ID)
 		return;
 
+	/* A NAPI that a failed queue start left disabled cannot take the
+	 * completion
+	 */
+	if (txr->bnapi->rxq_stopped)
+		close_path = false;
 	cmpl_ring_id = close_path ? bnxt_cp_ring_for_tx(bp, txr) :
 		       INVALID_HW_RING_ID;
 	hwrm_ring_free_send_msg(bp, ring, RING_FREE_REQ_RING_TYPE_TX,
@@ -12217,7 +12225,9 @@ static void bnxt_disable_napi(struct bnxt *bp)
 			cpr->sw_stats->tx.tx_resets++;
 		if (bnapi->in_reset)
 			cpr->sw_stats->rx.rx_resets++;
-		napi_disable_locked(&bnapi->napi);
+		/* A queue that failed to start again keeps its NAPI disabled */
+		if (!bnapi->rxq_stopped)
+			napi_disable_locked(&bnapi->napi);
 	}
 }
 
@@ -12234,6 +12244,8 @@ static void bnxt_enable_napi(struct bnxt *bp)
 
 		cpr = &bnapi->cp_ring;
 		bnapi->in_reset = false;
+		bnapi->rxq_stopped = 0;
+		bnapi->rxq_start_failed = 0;
 
 		if (bnapi->rx_ring) {
 			INIT_WORK(&cpr->dim.work, bnxt_dim_work);
@@ -16505,6 +16517,12 @@ static int bnxt_queue_mem_alloc(struct net_device *dev,
 		return -ENETDOWN;
 
 	rxr = &bp->rx_ring[idx];
+	/* A queue whose old memory failed to start again stays down until
+	 * the device resets or closes
+	 */
+	if (rxr->bnapi->rxq_stopped)
+		return -ENETDOWN;
+
 	clone = qmem;
 	memcpy(clone, rxr, sizeof(*rxr));
 	bnxt_init_rx_ring_struct(bp, clone);
@@ -16516,9 +16534,6 @@ static int bnxt_queue_mem_alloc(struct net_device *dev,
 	clone->rx_next_cons = 0;
 	clone->need_head_pool = false;
 	clone->rx_page_size = qcfg->rx_page_size;
-	clone->rx_agg_bmap = NULL;
-	clone->rx_tpa = NULL;
-	clone->rx_tpa_idx_map = NULL;
 
 	rc = bnxt_alloc_rx_page_pool(bp, clone, rxr->page_pool->p.nid);
 	if (rc)
@@ -16673,6 +16688,54 @@ static void bnxt_copy_rx_ring(struct bnxt *bp,
 	dst->rx_agg_bmap = src->rx_agg_bmap;
 }
 
+/* Takes RX queue @idx off the VNICs, frees its firmware rings and
+ * disables its NAPI, as a stopped queue is. A start that failed part way
+ * calls this too, so only what is there gets freed.
+ */
+static void bnxt_queue_quiesce(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
+			       int idx)
+{
+	struct bnxt_napi *bnapi = rxr->bnapi;
+	struct bnxt_cp_ring_info *cpr;
+	struct bnxt_vnic_info *vnic;
+	int i;
+
+	for (i = 0; i < bp->nr_vnics; i++) {
+		vnic = &bp->vnic_info[i];
+
+		bnxt_set_vnic_mru_p5(bp, vnic, 0, idx);
+	}
+	bnxt_set_rss_ctx_vnic_mru(bp, 0, idx);
+	/* Make sure NAPI sees that the VNIC is disabled */
+	synchronize_net();
+	cpr = &bnapi->cp_ring;
+	cancel_work_sync(&cpr->dim.work);
+	bnxt_hwrm_rx_ring_free(bp, rxr, false);
+	bnxt_hwrm_rx_agg_ring_free(bp, rxr, false);
+
+	if (bp->flags & BNXT_FLAG_SHARED_RINGS)
+		bnxt_tx_queue_stop(bp, idx);
+
+	/* Disable NAPI now after freeing the rings because HWRM_RING_FREE
+	 * completion is handled in NAPI to guarantee no more DMA on that ring
+	 * after seeing the completion.
+	 */
+	if (!bnapi->rxq_stopped) {
+		napi_disable_locked(&bnapi->napi);
+		bnapi->rxq_stopped = 1;
+	}
+	/* After the NAPI is off, which a failed start may have turned on */
+	page_pool_disable_direct_recycling(rxr->page_pool);
+	if (bnxt_separate_head_pool(rxr))
+		page_pool_disable_direct_recycling(rxr->head_pool);
+
+	if (bp->tph_mode) {
+		bnxt_hwrm_cp_ring_free(bp, rxr->rx_cpr);
+		bnxt_clear_one_cp_ring(bp, rxr->rx_cpr);
+	}
+	bnxt_db_nq(bp, &cpr->cp_db, cpr->cp_raw_cons);
+}
+
 static int bnxt_queue_start(struct net_device *dev,
 			    struct netdev_queue_config *qcfg,
 			    void *qmem, int idx)
@@ -16709,12 +16772,12 @@ static int bnxt_queue_start(struct net_device *dev,
 	 */
 	rc = bnxt_hwrm_rx_ring_alloc(bp, rxr);
 	if (rc)
-		goto err_reset;
+		goto err_hwrm;
 
 	if (bp->tph_mode) {
 		rc = bnxt_hwrm_cp_ring_alloc_p5(bp, rxr->rx_cpr);
 		if (rc)
-			goto err_reset;
+			goto err_hwrm;
 
 		rc = bnxt_hwrm_set_rx_ring_coal(bp, bnapi);
 		if (rc)
@@ -16724,7 +16787,7 @@ static int bnxt_queue_start(struct net_device *dev,
 
 	rc = bnxt_hwrm_rx_agg_ring_alloc(bp, rxr);
 	if (rc)
-		goto err_reset;
+		goto err_hwrm;
 
 	bnxt_db_write(bp, &rxr->rx_db, rxr->rx_prod);
 	if (bp->flags & BNXT_FLAG_AGG_RINGS)
@@ -16733,11 +16796,12 @@ static int bnxt_queue_start(struct net_device *dev,
 	if (bp->flags & BNXT_FLAG_SHARED_RINGS) {
 		rc = bnxt_tx_queue_start(bp, idx);
 		if (rc)
-			goto err_reset;
+			goto err_hwrm;
 	}
 
 	bnxt_enable_rx_page_pool(rxr);
 	napi_enable_locked(&bnapi->napi);
+	bnapi->rxq_stopped = 0;
 	bnxt_db_nq_arm(bp, &cpr->cp_db, cpr->cp_raw_cons);
 
 	mru = bp->dev->mtu + VLAN_ETH_HLEN;
@@ -16746,16 +16810,30 @@ static int bnxt_queue_start(struct net_device *dev,
 
 		rc = bnxt_set_vnic_mru_p5(bp, vnic, mru, idx);
 		if (rc)
-			return rc;
+			goto err_hwrm;
 	}
-	return bnxt_set_rss_ctx_vnic_mru(bp, mru, idx);
+	rc = bnxt_set_rss_ctx_vnic_mru(bp, mru, idx);
+	if (rc)
+		goto err_hwrm;
 
-err_reset:
+	bnapi->rxq_start_failed = 0;
+	return 0;
+
+err_hwrm:
 	netdev_err(bp->dev, "Unexpected HWRM error during queue start rc: %d\n",
 		   rc);
-	napi_enable_locked(&bnapi->napi);
-	bnxt_db_nq_arm(bp, &cpr->cp_db, cpr->cp_raw_cons);
-	netif_close(dev);
+	/* Leave the queue stopped and holding nothing of @qmem, so that the
+	 * core can start the old queue again and free @qmem
+	 */
+	bnxt_queue_quiesce(bp, rxr, idx);
+	bnxt_reset_rx_ring_struct(bp, rxr);
+
+	/* The core starts the old queue next. If that fails too, the VNICs
+	 * stay off, so reset the device.
+	 */
+	if (bnapi->rxq_start_failed)
+		bnxt_queue_sp_work(bp, BNXT_RESET_TASK_SP_EVENT);
+	bnapi->rxq_start_failed = 1;
 	return rc;
 }
 
@@ -16763,43 +16841,9 @@ static int bnxt_queue_stop(struct net_device *dev, void *qmem, int idx)
 {
 	struct bnxt *bp = netdev_priv(dev);
 	struct bnxt_rx_ring_info *rxr;
-	struct bnxt_cp_ring_info *cpr;
-	struct bnxt_vnic_info *vnic;
-	struct bnxt_napi *bnapi;
-	int i;
 
-	for (i = 0; i < bp->nr_vnics; i++) {
-		vnic = &bp->vnic_info[i];
-
-		bnxt_set_vnic_mru_p5(bp, vnic, 0, idx);
-	}
-	bnxt_set_rss_ctx_vnic_mru(bp, 0, idx);
-	/* Make sure NAPI sees that the VNIC is disabled */
-	synchronize_net();
 	rxr = &bp->rx_ring[idx];
-	bnapi = rxr->bnapi;
-	cpr = &bnapi->cp_ring;
-	cancel_work_sync(&cpr->dim.work);
-	bnxt_hwrm_rx_ring_free(bp, rxr, false);
-	bnxt_hwrm_rx_agg_ring_free(bp, rxr, false);
-	page_pool_disable_direct_recycling(rxr->page_pool);
-	if (bnxt_separate_head_pool(rxr))
-		page_pool_disable_direct_recycling(rxr->head_pool);
-
-	if (bp->flags & BNXT_FLAG_SHARED_RINGS)
-		bnxt_tx_queue_stop(bp, idx);
-
-	/* Disable NAPI now after freeing the rings because HWRM_RING_FREE
-	 * completion is handled in NAPI to guarantee no more DMA on that ring
-	 * after seeing the completion.
-	 */
-	napi_disable_locked(&bnapi->napi);
-
-	if (bp->tph_mode) {
-		bnxt_hwrm_cp_ring_free(bp, rxr->rx_cpr);
-		bnxt_clear_one_cp_ring(bp, rxr->rx_cpr);
-	}
-	bnxt_db_nq(bp, &cpr->cp_db, cpr->cp_raw_cons);
+	bnxt_queue_quiesce(bp, rxr, idx);
 
 	memcpy(qmem, rxr, sizeof(*rxr));
 	bnxt_init_rx_ring_struct(bp, qmem);
