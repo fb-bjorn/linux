@@ -87,6 +87,7 @@ static int mlx5e_xsk_enable_locked(struct mlx5e_priv *priv,
 	enum mlx5e_mpwrq_umr_mode umr_mode;
 	struct mlx5e_xsk_param xsk;
 	struct mlx5e_channel *c;
+	u8 rq_type;
 	int err;
 
 	if (unlikely(mlx5e_xsk_get_pool(&priv->channels.params, &priv->xsk, ix)))
@@ -112,9 +113,9 @@ static int mlx5e_xsk_enable_locked(struct mlx5e_priv *priv,
 	if (err)
 		goto err_remove_pool;
 
+	rq_type = mlx5e_rq_param_type(&cparam->rq);
 	umr_mode = mlx5e_mpwrq_umr_mode(mdev, &cparam->rq_opt);
-	if (!xsk.sg &&
-	    params->rq_wq_type == MLX5_WQ_TYPE_LINKED_LIST_STRIDING_RQ &&
+	if (rq_type == MLX5_WQ_TYPE_LINKED_LIST_STRIDING_RQ &&
 	    umr_mode == MLX5E_MPWRQ_UMR_MODE_OVERSIZED) {
 		const char *recommendation = is_power_of_2(xsk.chunk_size) ?
 			"Upgrade firmware" : "Disable striding RQ";

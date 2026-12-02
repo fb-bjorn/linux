@@ -72,6 +72,7 @@ static int mlx5e_init_xsk_rq(struct mlx5e_channel *c,
 			     struct mlx5e_params *params,
 			     struct xsk_buff_pool *pool,
 			     struct mlx5e_xsk_param *xsk,
+			     struct mlx5e_rq_param *rq_param,
 			     struct mlx5e_rq *rq)
 {
 	struct mlx5_core_dev *mdev = c->mdev;
@@ -79,7 +80,7 @@ static int mlx5e_init_xsk_rq(struct mlx5e_channel *c,
 	int rq_xdp_ix;
 	int err;
 
-	rq->wq_type      = xsk->sg ? MLX5_WQ_TYPE_CYCLIC : params->rq_wq_type;
+	rq->wq_type      = mlx5e_rq_param_type(rq_param);
 	rq->pdev         = c->pdev;
 	rq->netdev       = c->netdev;
 	rq->priv         = c->priv;
@@ -114,7 +115,7 @@ static int mlx5e_open_xsk_rq(struct mlx5e_channel *c,
 	struct mlx5e_rq *xskrq = &c->xskrq;
 	int err;
 
-	err = mlx5e_init_xsk_rq(c, params, pool, rqo->xsk, xskrq);
+	err = mlx5e_init_xsk_rq(c, params, pool, rqo->xsk, rq_param, xskrq);
 	if (err)
 		return err;
 

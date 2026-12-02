@@ -36,6 +36,13 @@ struct mlx5e_rq_param {
 	u32                        xdp_frag_size;
 };
 
+static inline u8 mlx5e_rq_param_type(const struct mlx5e_rq_param *param)
+{
+	const void *wq = MLX5_ADDR_OF(rqc, param->rqc, wq);
+
+	return MLX5_GET(wq, wq, wq_type);
+}
+
 struct mlx5e_sq_param {
 	struct mlx5e_cq_param      cqp;
 	u32                        sqc[MLX5_ST_SZ_DW(sqc)];

@@ -567,8 +567,15 @@ int mlx5e_mpwrq_validate_regular(struct mlx5_core_dev *mdev, struct mlx5e_params
 	return 0;
 }
 
-int mlx5e_mpwrq_validate_xsk(struct mlx5_core_dev *mdev, struct mlx5e_params *params,
-			     struct mlx5e_rq_opt_param *rqo)
+enum mlx5e_xsk_rq_check {
+	MLX5E_XSK_RQ_QUIET,
+	MLX5E_XSK_RQ_REPORT,
+};
+
+static int mlx5e_check_xsk_mpwrq(struct mlx5_core_dev *mdev,
+				 struct mlx5e_params *params,
+				 struct mlx5e_rq_opt_param *rqo,
+				 enum mlx5e_xsk_rq_check check)
 {
 	enum mlx5e_mpwrq_umr_mode umr_mode = mlx5e_mpwrq_umr_mode(mdev, rqo);
 	struct mlx5e_xsk_param *xsk = mlx5e_rqo_xsk_param(rqo);
@@ -576,13 +583,15 @@ int mlx5e_mpwrq_validate_xsk(struct mlx5_core_dev *mdev, struct mlx5e_params *pa
 	u16 max_mtu_pkts;
 
 	if (!mlx5e_check_fragmented_striding_rq_cap(mdev, page_shift, umr_mode)) {
-		mlx5_core_err(mdev, "Striding RQ for XSK can't be activated with page_shift %u and umr_mode %d\n",
-			      page_shift, umr_mode);
+		if (check == MLX5E_XSK_RQ_REPORT)
+			mlx5_core_err(mdev, "Striding RQ for XSK can't be activated with page_shift %u and umr_mode %d\n",
+				      page_shift, umr_mode);
 		return -EOPNOTSUPP;
 	}
 
 	if (!mlx5e_rx_mpwqe_is_linear_skb(mdev, params, rqo)) {
-		mlx5_core_err(mdev, "Striding RQ linear mode for XSK can't be activated with current params\n");
+		if (check == MLX5E_XSK_RQ_REPORT)
+			mlx5_core_err(mdev, "Striding RQ linear mode for XSK can't be activated with current params\n");
 		return -EINVAL;
 	}
 
@@ -592,13 +601,21 @@ int mlx5e_mpwrq_validate_xsk(struct mlx5_core_dev *mdev, struct mlx5e_params *pa
 	max_mtu_pkts = min_t(u8, MLX5E_PARAMS_MAXIMUM_LOG_RQ_SIZE,
 			     mlx5e_mpwrq_max_log_rq_pkts(mdev, page_shift, xsk->unaligned));
 	if (params->log_rq_mtu_frames > max_mtu_pkts) {
-		mlx5_core_err(mdev, "Current RQ length %d is too big for XSK with given frame size %u\n",
-			      1 << params->log_rq_mtu_frames,
-			      xsk->chunk_size);
+		if (check == MLX5E_XSK_RQ_REPORT)
+			mlx5_core_err(mdev, "Current RQ length %d is too big for XSK with given frame size %u\n",
+				      1 << params->log_rq_mtu_frames,
+				      xsk->chunk_size);
 		return -EINVAL;
 	}
 
 	return 0;
+}
+
+int mlx5e_mpwrq_validate_xsk(struct mlx5_core_dev *mdev,
+			     struct mlx5e_params *params,
+			     struct mlx5e_rq_opt_param *rqo)
+{
+	return mlx5e_check_xsk_mpwrq(mdev, params, rqo, MLX5E_XSK_RQ_REPORT);
 }
 
 void mlx5e_init_rq_type_params(struct mlx5_core_dev *mdev,
@@ -1335,6 +1352,23 @@ int mlx5e_build_channel_param(struct mlx5_core_dev *mdev,
 	return 0;
 }
 
+static u8 mlx5e_xsk_rq_type(struct mlx5_core_dev *mdev,
+			    struct mlx5e_params *params,
+			    struct mlx5e_rq_opt_param *rqo)
+{
+	struct mlx5e_xsk_param *xsk = mlx5e_rqo_xsk_param(rqo);
+
+	if (!xsk->sg || params->rq_wq_type == MLX5_WQ_TYPE_CYCLIC)
+		return params->rq_wq_type;
+
+	/* Striding requires a single chunk and a supported queue layout. */
+	if (MLX5E_SW2HW_MTU(params, params->sw_mtu) > xsk->frame_size ||
+	    mlx5e_check_xsk_mpwrq(mdev, params, rqo, MLX5E_XSK_RQ_QUIET))
+		return MLX5_WQ_TYPE_CYCLIC;
+
+	return params->rq_wq_type;
+}
+
 int mlx5e_build_xsk_channel_param(struct mlx5_core_dev *mdev,
 				  struct mlx5e_params *params,
 				  struct mlx5e_xsk_param *xsk,
@@ -1347,11 +1381,9 @@ int mlx5e_build_xsk_channel_param(struct mlx5_core_dev *mdev,
 	if (!mlx5e_validate_xsk_param(params, &cparam->rq_opt, mdev))
 		return -EINVAL;
 
-	/* Striding RQs cannot skip the headroom between UMEM chunks. */
-	if (xsk->sg) {
-		rq_params.rq_wq_type = MLX5_WQ_TYPE_CYCLIC;
+	rq_params.rq_wq_type = mlx5e_xsk_rq_type(mdev, params, &cparam->rq_opt);
+	if (rq_params.rq_wq_type != params->rq_wq_type)
 		memset(&cparam->rq, 0, sizeof(cparam->rq));
-	}
 
 	err = mlx5e_build_rq_param(mdev, &rq_params, &cparam->rq_opt,
 				   &cparam->rq);
