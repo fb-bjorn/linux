@@ -839,7 +839,8 @@ Setting up
   device, and on a queue that has no RX queue, such as a TX-only
   queue. A queue that the device leases to another device fails with
   EBUSY. A queue whose page pools do not take the provider, as on mlx5
-  without a striding RQ, fails with ENODATA.
+  without a striding RQ or on bnxt in switchdev mode, fails with
+  ENODATA.
   A queue id beyond both the RX and the TX queues fails with EINVAL, as
   in the classic modes.
 

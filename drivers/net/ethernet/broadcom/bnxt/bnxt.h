@@ -2777,6 +2777,8 @@ struct bnxt {
 	struct devlink		*dl;
 	struct devlink_port	dl_port;
 	enum devlink_eswitch_mode eswitch_mode;
+	/* Switchdev mode is being set up, see bnxt_dl_eswitch_mode_set() */
+	u8			eswitch_entering;
 	struct bnxt_vf_rep	**vf_reps; /* array of vf-rep ptrs */
 	u16			*cfa_code_map; /* cfa_code -> vf_idx map */
 	u8			dsn[8];

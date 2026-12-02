@@ -561,6 +561,7 @@ int bnxt_dl_eswitch_mode_set(struct devlink *devlink, u16 mode,
 			     struct netlink_ext_ack *extack)
 {
 	struct bnxt *bp = bnxt_get_bp_from_dl(devlink);
+	bool xdp_only;
 	int ret = 0;
 
 	if (bp->eswitch_mode == mode) {
@@ -581,6 +582,20 @@ int bnxt_dl_eswitch_mode_set(struct devlink *devlink, u16 mode,
 			return -ENOTSUPP;
 		}
 
+		/* Binds hold the instance lock too: until the mode is set, no
+		 * page pool takes an XDP-only provider, see
+		 * bnxt_alloc_rx_page_pool()
+		 */
+		netdev_lock(bp->dev);
+		xdp_only = dev_has_xdp_only_mp(bp->dev);
+		bp->eswitch_entering = !xdp_only;
+		netdev_unlock(bp->dev);
+		if (xdp_only) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "An XDP-only memory provider is in use");
+			return -EBUSY;
+		}
+
 		/* Create representors for existing VFs */
 		if (pci_num_vf(bp->pdev) > 0)
 			ret = bnxt_vf_reps_create(bp);
@@ -590,8 +605,11 @@ int bnxt_dl_eswitch_mode_set(struct devlink *devlink, u16 mode,
 		return -EINVAL;
 	}
 
+	netdev_lock(bp->dev);
 	if (!ret)
 		bp->eswitch_mode = mode;
+	bp->eswitch_entering = 0;
+	netdev_unlock(bp->dev);
 
 	return ret;
 }
