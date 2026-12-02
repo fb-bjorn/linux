@@ -72,11 +72,16 @@ void mlx5e_build_xsk_param(struct xsk_buff_pool *pool, struct mlx5e_xsk_param *x
 	xsk->headroom = xsk_pool_get_headroom(pool);
 	xsk->chunk_size = xsk_pool_get_chunk_size(pool);
 	xsk->unaligned = pool->unaligned;
+	xsk->sg = !!(pool->umem->flags & XDP_UMEM_SG_FLAG);
+	/* Leave room for the head when XDP needs a page-backed copy. */
+	xsk->frame_size = min_t(u32, xsk_pool_get_rx_frame_size(pool),
+				SKB_MAX_HEAD(XDP_PACKET_HEADROOM));
 }
 
 static int mlx5e_xsk_enable_locked(struct mlx5e_priv *priv,
 				   struct xsk_buff_pool *pool, u16 ix)
 {
+	struct mlx5_core_dev *mdev = mlx5_sd_ch_ix_get_dev(priv->mdev, ix);
 	struct mlx5e_params *params = &priv->channels.params;
 	struct mlx5e_channel_param *cparam;
 	enum mlx5e_mpwrq_umr_mode umr_mode;
@@ -94,7 +99,7 @@ static int mlx5e_xsk_enable_locked(struct mlx5e_priv *priv,
 	if (!cparam)
 		return -ENOMEM;
 
-	err = mlx5e_xsk_map_pool(mlx5_sd_ch_ix_get_dev(priv->mdev, ix), pool);
+	err = mlx5e_xsk_map_pool(mdev, pool);
 	if (unlikely(err))
 		goto err_free_cparam;
 
@@ -103,10 +108,13 @@ static int mlx5e_xsk_enable_locked(struct mlx5e_priv *priv,
 		goto err_unmap_pool;
 
 	mlx5e_build_xsk_param(pool, &xsk);
-	mlx5e_build_xsk_channel_param(priv->mdev, params, &xsk, cparam);
+	err = mlx5e_build_xsk_channel_param(mdev, params, &xsk, cparam);
+	if (err)
+		goto err_remove_pool;
 
-	umr_mode = mlx5e_mpwrq_umr_mode(priv->mdev, &cparam->rq_opt);
-	if (priv->channels.params.rq_wq_type == MLX5_WQ_TYPE_LINKED_LIST_STRIDING_RQ &&
+	umr_mode = mlx5e_mpwrq_umr_mode(mdev, &cparam->rq_opt);
+	if (!xsk.sg &&
+	    params->rq_wq_type == MLX5_WQ_TYPE_LINKED_LIST_STRIDING_RQ &&
 	    umr_mode == MLX5E_MPWRQ_UMR_MODE_OVERSIZED) {
 		const char *recommendation = is_power_of_2(xsk.chunk_size) ?
 			"Upgrade firmware" : "Disable striding RQ";
@@ -117,14 +125,14 @@ static int mlx5e_xsk_enable_locked(struct mlx5e_priv *priv,
 
 	if (!test_bit(MLX5E_STATE_OPENED, &priv->state)) {
 		/* XSK objects will be created on open. */
-		goto validate_closed;
+		goto out;
 	}
 
 	if (!params->xdp_prog) {
 		/* XSK objects will be created when an XDP program is set,
 		 * and the channels are reopened.
 		 */
-		goto validate_closed;
+		goto out;
 	}
 
 	c = priv->channels.c[ix];
@@ -145,6 +153,7 @@ static int mlx5e_xsk_enable_locked(struct mlx5e_priv *priv,
 	mlx5e_deactivate_rq(&c->rq);
 	mlx5e_flush_rq(&c->rq, MLX5_RQC_STATE_RDY);
 
+out:
 	kvfree(cparam);
 
 	return 0;
@@ -159,19 +168,6 @@ err_free_cparam:
 	kvfree(cparam);
 
 	return err;
-
-validate_closed:
-	/* Check the configuration in advance, rather than fail at a later stage
-	 * (in mlx5e_xdp_set or on open) and end up with no channels.
-	 */
-	if (!mlx5e_validate_xsk_param(params, &cparam->rq_opt, priv->mdev)) {
-		err = -EINVAL;
-		goto err_remove_pool;
-	}
-
-	kvfree(cparam);
-
-	return 0;
 }
 
 static int mlx5e_xsk_disable_locked(struct mlx5e_priv *priv, u16 ix)

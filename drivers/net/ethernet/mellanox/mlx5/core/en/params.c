@@ -2,6 +2,7 @@
 /* Copyright (c) 2019 Mellanox Technologies. */
 
 #include "en/params.h"
+#include "en/xsk/setup.h"
 #include "en/txrx.h"
 #include "en/port.h"
 #include "en_accel/en_accel.h"
@@ -481,8 +482,9 @@ u16 mlx5e_get_rq_headroom(struct mlx5_core_dev *mdev,
 			  struct mlx5e_rq_opt_param *rqo)
 {
 	u16 linear_headroom = mlx5e_get_linear_rq_headroom(params, rqo);
+	struct mlx5e_xsk_param *xsk = mlx5e_rqo_xsk_param(rqo);
 
-	if (params->rq_wq_type == MLX5_WQ_TYPE_CYCLIC)
+	if ((xsk && xsk->sg) || params->rq_wq_type == MLX5_WQ_TYPE_CYCLIC)
 		return linear_headroom;
 
 	if (mlx5e_rx_mpwqe_is_linear_skb(mdev, params, rqo))
@@ -709,6 +711,7 @@ static int mlx5e_build_rq_frags_info(struct mlx5_core_dev *mdev,
 				     struct mlx5e_rq_frags_info *info,
 				     u32 *xdp_frag_size)
 {
+	struct mlx5e_xsk_param *xsk = mlx5e_rqo_xsk_param(rqo);
 	u32 byte_count = MLX5E_SW2HW_MTU(params, params->sw_mtu);
 	int frag_size_max = DEFAULT_FRAG_SIZE;
 	int first_frag_size_max;
@@ -716,6 +719,19 @@ static int mlx5e_build_rq_frags_info(struct mlx5_core_dev *mdev,
 	u16 headroom;
 	int max_mtu;
 	int i;
+
+	if (xsk && xsk->sg) {
+		for (i = 0; byte_count; i++) {
+			u32 len = min(byte_count, xsk->frame_size);
+
+			info->arr[i].frag_size = len;
+			info->arr[i].frag_stride = xsk->chunk_size;
+			byte_count -= len;
+		}
+		info->num_frags = i;
+		info->wqe_index_mask = 0;
+		goto out;
+	}
 
 	if (mlx5e_rx_is_linear_skb(mdev, params, rqo)) {
 		int frag_stride;
@@ -1319,12 +1335,29 @@ int mlx5e_build_channel_param(struct mlx5_core_dev *mdev,
 	return 0;
 }
 
-void mlx5e_build_xsk_channel_param(struct mlx5_core_dev *mdev,
-				   struct mlx5e_params *params,
-				   struct mlx5e_xsk_param *xsk,
-				   struct mlx5e_channel_param *cparam)
+int mlx5e_build_xsk_channel_param(struct mlx5_core_dev *mdev,
+				  struct mlx5e_params *params,
+				  struct mlx5e_xsk_param *xsk,
+				  struct mlx5e_channel_param *cparam)
 {
+	struct mlx5e_params rq_params = *params;
+	int err;
+
 	cparam->rq_opt.xsk = xsk;
-	mlx5e_build_rq_param(mdev, params, &cparam->rq_opt, &cparam->rq);
+	if (!mlx5e_validate_xsk_param(params, &cparam->rq_opt, mdev))
+		return -EINVAL;
+
+	/* Striding RQs cannot skip the headroom between UMEM chunks. */
+	if (xsk->sg) {
+		rq_params.rq_wq_type = MLX5_WQ_TYPE_CYCLIC;
+		memset(&cparam->rq, 0, sizeof(cparam->rq));
+	}
+
+	err = mlx5e_build_rq_param(mdev, &rq_params, &cparam->rq_opt,
+				   &cparam->rq);
+	if (err)
+		return err;
+
 	mlx5e_build_xdpsq_param(mdev, params, &cparam->xdp_sq);
+	return 0;
 }

@@ -42,6 +42,21 @@ bool mlx5e_validate_xsk_param(struct mlx5e_params *params,
 		return false;
 	}
 
+	if (xsk->sg) {
+		u32 mtu = MLX5E_SW2HW_MTU(params, params->sw_mtu);
+		u32 segs = MLX5E_XSK_MAX_SEGS;
+
+		/* A fragment must fit in one backing page. */
+		if (xsk->unaligned || params->packet_merge.type !=
+				      MLX5E_PACKET_MERGE_NONE)
+			return false;
+
+		if (params->xdp_prog && !params->xdp_prog->aux->xdp_has_frags)
+			segs = 1;
+
+		return mtu <= xsk->frame_size * segs;
+	}
+
 	/* frag_sz is different for regular and XSK RQs, so ensure that linear
 	 * SKB mode is possible.
 	 */
@@ -60,10 +75,11 @@ static int mlx5e_init_xsk_rq(struct mlx5e_channel *c,
 			     struct mlx5e_rq *rq)
 {
 	struct mlx5_core_dev *mdev = c->mdev;
+	u32 frag_size = xsk->sg ? xsk->chunk_size : 0;
 	int rq_xdp_ix;
 	int err;
 
-	rq->wq_type      = params->rq_wq_type;
+	rq->wq_type      = xsk->sg ? MLX5_WQ_TYPE_CYCLIC : params->rq_wq_type;
 	rq->pdev         = c->pdev;
 	rq->netdev       = c->netdev;
 	rq->priv         = c->priv;
@@ -83,7 +99,8 @@ static int mlx5e_init_xsk_rq(struct mlx5e_channel *c,
 	if (err)
 		return err;
 
-	return xdp_rxq_info_reg(&rq->xdp_rxq, rq->netdev, rq_xdp_ix, c->napi.napi_id);
+	return __xdp_rxq_info_reg(&rq->xdp_rxq, rq->netdev, rq_xdp_ix,
+				  c->napi.napi_id, frag_size);
 }
 
 static int mlx5e_open_xsk_rq(struct mlx5e_channel *c,
@@ -119,9 +136,6 @@ int mlx5e_open_xsk(struct mlx5e_priv *priv, struct mlx5e_params *params,
 	int err;
 
 	mlx5e_build_create_cq_param(&ccp, c);
-
-	if (!mlx5e_validate_xsk_param(params, &cparam->rq_opt, priv->mdev))
-		return -EINVAL;
 
 	err = mlx5e_open_cq(c->mdev, params->rx_cq_moderation, &cparam->rq.cqp, &ccp,
 			    &c->xskrq.cq);

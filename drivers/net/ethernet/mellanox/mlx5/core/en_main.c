@@ -1428,7 +1428,7 @@ int mlx5e_open_rq(struct mlx5e_params *params, struct mlx5e_rq_param *rq_param,
 	/* For CQE compression on striding RQ, use stride index provided by
 	 * HW if capability is supported.
 	 */
-	if (MLX5E_GET_PFLAG(params, MLX5E_PFLAG_RX_STRIDING_RQ) &&
+	if (rq->wq_type == MLX5_WQ_TYPE_LINKED_LIST_STRIDING_RQ &&
 	    MLX5_CAP_GEN(mdev, mini_cqe_resp_stride_index))
 		__set_bit(MLX5E_RQ_STATE_MINI_CQE_HW_STRIDX, &rq->state);
 
@@ -2911,7 +2911,10 @@ static int mlx5e_open_channel(struct mlx5e_priv *priv, int ix,
 
 	if (xsk_pool) {
 		mlx5e_build_xsk_param(xsk_pool, &xsk);
-		mlx5e_build_xsk_channel_param(priv->mdev, params, &xsk, cparam);
+		err = mlx5e_build_xsk_channel_param(mdev, params, &xsk, cparam);
+		if (err)
+			goto err_close_queues;
+
 		err = mlx5e_open_xsk(priv, params, cparam, xsk_pool, c);
 		if (unlikely(err))
 			goto err_close_queues;
@@ -4770,6 +4773,15 @@ static bool mlx5e_xsk_validate_mtu(struct net_device *netdev,
 
 		mlx5e_build_xsk_param(xsk_pool, &xsk);
 		rqo.xsk = &xsk;
+		if (xsk.sg) {
+			if (!mlx5e_validate_xsk_param(new_params, &rqo, mdev)) {
+				netdev_err(netdev,
+					   "XSK channel %u cannot use MTU %u\n",
+					   ix, new_params->sw_mtu);
+				return false;
+			}
+			continue;
+		}
 		max_xdp_mtu = mlx5e_xdp_max_mtu(new_params, &rqo);
 
 		/* Validate XSK params and XDP MTU in advance */
@@ -5331,6 +5343,13 @@ static int mlx5e_xdp_set(struct net_device *netdev, struct bpf_prog *prog)
 		err = mlx5e_xdp_allowed(netdev, priv->mdev, &new_params);
 		if (err)
 			goto unlock;
+
+		if (!prog->aux->xdp_has_frags && priv->xsk.refcnt &&
+		    !mlx5e_xsk_validate_mtu(netdev, &priv->channels,
+					    &new_params, priv->mdev)) {
+			err = -EINVAL;
+			goto unlock;
+		}
 	}
 
 	/* no need for full reset when exchanging programs */
