@@ -146,12 +146,16 @@ static inline bool xsk_buff_add_frag(struct xdp_buff *head,
 {
 	struct xdp_buff_xsk *frag = container_of(xdp, struct xdp_buff_xsk, xdp);
 	const void *data = xdp->data;
+	netmem_ref netmem;
 
 	/* Duplicate fill ring entries map to the same xskb in aligned mode */
 	if (unlikely(xdp == head || !list_empty(&frag->list_node)))
 		return false;
 
-	if (!__xdp_buff_add_frag(head, virt_to_netmem(data),
+	/* UMEM is vmapped. An aligned chunk fits in one backing page. */
+	netmem = frag->pool->unaligned ? virt_to_netmem(data) :
+		 page_to_netmem(vmalloc_to_page(data));
+	if (!__xdp_buff_add_frag(head, netmem,
 				 offset_in_page(data), xdp->data_end - data,
 				 xdp->frame_sz, false))
 		return false;
