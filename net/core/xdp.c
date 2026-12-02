@@ -575,13 +575,47 @@ void xdp_attachment_setup(struct xdp_attachment_info *info,
 }
 EXPORT_SYMBOL_GPL(xdp_attachment_setup);
 
+static int xdp_copy_zc_frags(struct xdp_frame *xdpf,
+			     const struct list_head *frags)
+{
+	struct skb_shared_info *sinfo = xdp_get_shared_info_from_frame(xdpf);
+	struct xdp_buff_xsk *frag;
+
+	sinfo->nr_frags = 0;
+	sinfo->xdp_frags_size = 0;
+	sinfo->xdp_frags_truesize = 0;
+	xdpf->flags |= XDP_FLAGS_HAS_FRAGS;
+
+	list_for_each_entry(frag, frags, list_node) {
+		u32 len = frag->xdp.data_end - frag->xdp.data;
+		struct page *page = dev_alloc_page();
+
+		if (!page)
+			return -ENOMEM;
+
+		memcpy(page_address(page), frag->xdp.data, len);
+		__skb_fill_page_desc_noacc(sinfo, sinfo->nr_frags, page, 0,
+					   len);
+		sinfo->nr_frags++;
+		sinfo->xdp_frags_size += len;
+		sinfo->xdp_frags_truesize += PAGE_SIZE;
+		if (page_is_pfmemalloc(page))
+			xdpf->flags |= XDP_FLAGS_FRAGS_PF_MEMALLOC;
+	}
+
+	return 0;
+}
+
 /* The source stays with the caller, even on success. */
 struct xdp_frame *xdp_copy_buff_to_frame(const struct xdp_buff *xdp)
 {
+	const struct xdp_buff_xsk *xskb = container_of(xdp, struct xdp_buff_xsk,
+						      xdp);
 	unsigned int metasize, totsize;
 	void *addr, *data_to_copy;
 	struct xdp_frame *xdpf;
 	struct page *page;
+	u32 frags_size;
 
 	/* Clone into a MEM_TYPE_PAGE_ORDER0 xdp_frame. */
 	metasize = xdp_data_meta_unsupported(xdp) ? 0 :
@@ -609,6 +643,27 @@ struct xdp_frame *xdp_copy_buff_to_frame(const struct xdp_buff *xdp)
 	xdpf->metasize = metasize;
 	xdpf->frame_sz = PAGE_SIZE;
 	xdpf->mem_type = MEM_TYPE_PAGE_ORDER0;
+
+	if (!xdp_buff_has_frags(xdp))
+		return xdpf;
+
+	frags_size = xdp_get_shared_info_from_buff(xdp)->xdp_frags_size;
+	if (sizeof(*xdpf) + totsize + frags_size <=
+	    SKB_WITH_OVERHEAD(PAGE_SIZE)) {
+		struct xdp_buff_xsk *frag;
+
+		addr += totsize;
+		list_for_each_entry(frag, &xskb->pool->xskb_list, list_node) {
+			u32 len = frag->xdp.data_end - frag->xdp.data;
+
+			memcpy(addr, frag->xdp.data, len);
+			addr += len;
+		}
+		xdpf->len += frags_size;
+	} else if (xdp_copy_zc_frags(xdpf, &xskb->pool->xskb_list)) {
+		xdp_return_frame(xdpf);
+		return NULL;
+	}
 
 	return xdpf;
 }
