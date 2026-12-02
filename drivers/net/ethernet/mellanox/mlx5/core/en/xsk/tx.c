@@ -104,11 +104,125 @@ static void mlx5e_xsk_tx_one(struct mlx5e_xdpsq *sq,
 	mlx5e_xsk_tx_push(sq, 1, meta);
 }
 
+static void mlx5e_xsk_tx_chain(struct mlx5e_xdpsq *sq,
+			       const struct xdp_desc *desc, u8 ndescs)
+{
+	struct xsk_buff_pool *pool = sq->xsk_pool;
+	dma_addr_t dma_arr[MLX5E_XSK_MAX_SEGS];
+	u8 inline_hdr[MLX5E_XDP_MIN_INLINE];
+	struct mlx5e_xmit_data_frags tx = {};
+	struct xsk_tx_metadata *meta;
+	struct skb_shared_info sinfo;
+	u32 copied = 0;
+	int i;
+
+	/* Gather the inline header before handing the payload to the NIC. */
+	tx.xd.data = inline_hdr;
+	if (sq->min_inline_mode != MLX5_INLINE_MODE_NONE)
+		tx.xd.len = sizeof(inline_hdr);
+
+	sinfo.xdp_frags_size = 0;
+	sinfo.nr_frags = 0;
+	for (i = 0; i < ndescs; i++) {
+		dma_addr_t dma = xsk_buff_raw_get_dma(pool, desc[i].addr);
+		u32 len = desc[i].len;
+
+		if (copied < tx.xd.len) {
+			void *data = xsk_buff_raw_get_data(pool, desc[i].addr);
+			u32 n = min(len, tx.xd.len - copied);
+
+			memcpy(inline_hdr + copied, data, n);
+			copied += n;
+			dma += n;
+			len -= n;
+		}
+		if (!len)
+			continue;
+
+		xsk_buff_raw_dma_sync_for_device(pool, dma, len);
+		dma_arr[sinfo.nr_frags] = dma;
+		skb_frag_size_set(&sinfo.frags[sinfo.nr_frags++], len);
+		sinfo.xdp_frags_size += len;
+	}
+	if (unlikely(copied < tx.xd.len)) {
+		sq->stats->err++;
+		goto post_err;
+	}
+
+	tx.xd.has_frags = !!sinfo.nr_frags;
+	tx.sinfo = &sinfo;
+	tx.dma_arr = dma_arr;
+	meta = xsk_buff_get_metadata(pool, desc->addr, desc->options);
+
+	if (!INDIRECT_CALL_1(sq->xmit_xdp_frame, mlx5e_xmit_xdp_frame,
+			     sq, &tx.xd, 0, &meta))
+		goto post_err;
+
+	mlx5e_xsk_tx_push(sq, ndescs, meta);
+	return;
+
+post_err:
+	mlx5e_xsk_tx_post_err(sq, ndescs);
+}
+
+static bool mlx5e_xsk_tx_sg(struct mlx5e_xdpsq *sq, unsigned int budget)
+{
+	struct xsk_buff_pool *pool = sq->xsk_pool;
+	u32 wq_sz = mlx5_wq_cyc_get_size(&sq->wq);
+	const u32 max_segs = MLX5E_XSK_MAX_SEGS;
+	u16 ds_cnt, wqebbs, stop_room;
+	bool busy = true;
+
+	/* Include the inline header in the maximum WQE size. */
+	ds_cnt = MLX5E_TX_WQE_EMPTY_DS_COUNT + max_segs + 1;
+	wqebbs = DIV_ROUND_UP(ds_cnt, MLX5_SEND_WQEBB_NUM_DS);
+	stop_room = MLX5E_STOP_ROOM(wqebbs);
+
+	while (budget >= max_segs) {
+		u32 avail = wq_sz - (u16)(sq->pc - sq->cc);
+		u32 batch = min_t(u32, budget, avail / stop_room);
+		u32 consumed, ndescs, i;
+
+		/* Allow a WQE and page padding per descriptor. */
+		if (batch < max_segs) {
+			sq->stats->full++;
+			break;
+		}
+
+		ndescs = xsk_tx_peek_batch(pool, batch, &consumed);
+		if (!consumed) {
+			busy = false;
+			break;
+		}
+
+		for (i = 0; i < ndescs;) {
+			const struct xdp_desc *desc = &pool->tx_descs[i];
+			u8 n = 1;
+
+			while (!xsk_is_eop_desc(&desc[n - 1]))
+				n++;
+
+			if (n == 1)
+				mlx5e_xsk_tx_one(sq, desc, 0);
+			else
+				mlx5e_xsk_tx_chain(sq, desc, n);
+			i += n;
+		}
+		budget -= consumed;
+	}
+
+	mlx5e_xmit_xdp_doorbell(sq);
+	return busy;
+}
+
 bool mlx5e_xsk_tx(struct mlx5e_xdpsq *sq, unsigned int budget)
 {
 	struct xsk_buff_pool *pool = sq->xsk_pool;
 	bool work_done = true;
 	bool flush = false;
+
+	if (pool->umem->flags & XDP_UMEM_SG_FLAG)
+		return mlx5e_xsk_tx_sg(sq, budget);
 
 	for (; budget; budget--) {
 		int check_result = INDIRECT_CALL_2(sq->xmit_xdp_frame_check,

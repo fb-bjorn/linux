@@ -1359,5 +1359,9 @@ int mlx5e_build_xsk_channel_param(struct mlx5_core_dev *mdev,
 		return err;
 
 	mlx5e_build_xdpsq_param(mdev, params, &cparam->xdp_sq);
+	/* The SG TX batch reserves space for regular WQEs. */
+	if (xsk->sg)
+		cparam->xdp_sq.is_mpw = false;
+
 	return 0;
 }
