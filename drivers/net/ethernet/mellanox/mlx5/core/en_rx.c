@@ -409,13 +409,18 @@ static inline void mlx5e_free_rx_wqe(struct mlx5e_rq *rq,
 		mlx5e_put_rx_frag(rq, wi);
 }
 
-static void mlx5e_xsk_free_rx_wqe(struct mlx5e_wqe_frag_info *wi)
+static void mlx5e_xsk_free_rx_wqe(struct mlx5e_rq *rq,
+				  struct mlx5e_wqe_frag_info *wi)
 {
-	if (wi->flags & BIT(MLX5E_WQE_FRAG_SKIP_RELEASE))
-		return;
+	int i;
 
-	xsk_buff_free(*wi->xskp);
-	wi->flags |= BIT(MLX5E_WQE_FRAG_SKIP_RELEASE);
+	for (i = 0; i < rq->wqe.info.num_frags; i++, wi++) {
+		if (wi->flags & BIT(MLX5E_WQE_FRAG_SKIP_RELEASE))
+			continue;
+
+		xsk_buff_free(*wi->xskp);
+		wi->flags |= BIT(MLX5E_WQE_FRAG_SKIP_RELEASE);
+	}
 }
 
 static void mlx5e_dealloc_rx_wqe(struct mlx5e_rq *rq, u16 ix)
@@ -423,7 +428,7 @@ static void mlx5e_dealloc_rx_wqe(struct mlx5e_rq *rq, u16 ix)
 	struct mlx5e_wqe_frag_info *wi = get_frag(rq, ix);
 
 	if (rq->xsk_pool) {
-		mlx5e_xsk_free_rx_wqe(wi);
+		mlx5e_xsk_free_rx_wqe(rq, wi);
 	} else {
 		mlx5e_free_rx_wqe(rq, wi);
 
@@ -450,7 +455,7 @@ static void mlx5e_xsk_free_rx_wqes(struct mlx5e_rq *rq, u16 ix, int wqe_bulk)
 		 * is no way to return the page to the userspace when the
 		 * interface goes down.
 		 */
-		mlx5e_xsk_free_rx_wqe(wi);
+		mlx5e_xsk_free_rx_wqe(rq, wi);
 	}
 }
 

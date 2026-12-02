@@ -593,23 +593,19 @@ static void mlx5e_init_frags_partition(struct mlx5e_rq *rq)
 
 static void mlx5e_init_xsk_buffs(struct mlx5e_rq *rq)
 {
-	int i;
+	struct xdp_buff **buffs = rq->wqe.alloc_units->xsk_buffs;
+	struct mlx5e_rq_frags_info *info = &rq->wqe.info;
+	int i, j;
 
-	/* Assumptions used by XSK batched allocator. */
-	WARN_ON(rq->wqe.info.num_frags != 1);
-	WARN_ON(rq->wqe.info.log_num_frags != 0);
-	WARN_ON(rq->wqe.info.arr[0].frag_stride != PAGE_SIZE);
-
-	/* Considering the above assumptions a fragment maps to a single
-	 * xsk_buff.
-	 */
 	for (i = 0; i < mlx5_wq_cyc_get_size(&rq->wqe.wq); i++) {
-		rq->wqe.frags[i].xskp = &rq->wqe.alloc_units->xsk_buffs[i];
+		int base = i << info->log_num_frags;
 
-		/* Skip first release due to deferred release as WQES are
-		 * not allocated yet.
-		 */
-		rq->wqe.frags[i].flags |= BIT(MLX5E_WQE_FRAG_SKIP_RELEASE);
+		for (j = base; j < base + info->num_frags; j++) {
+			struct mlx5e_wqe_frag_info *frag = &rq->wqe.frags[j];
+
+			frag->xskp = &buffs[j];
+			frag->flags = BIT(MLX5E_WQE_FRAG_SKIP_RELEASE);
+		}
 	}
 }
 

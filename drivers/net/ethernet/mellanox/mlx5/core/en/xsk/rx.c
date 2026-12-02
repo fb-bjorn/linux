@@ -162,12 +162,53 @@ err:
 	return -ENOMEM;
 }
 
+static int mlx5e_xsk_alloc_rx_sg(struct mlx5e_rq *rq, u16 ix, int bulk)
+{
+	struct mlx5e_rq_frags_info *info = &rq->wqe.info;
+	struct mlx5_wq_cyc *wq = &rq->wqe.wq;
+	int i;
+
+	for (i = 0; i < bulk; i++) {
+		int j = mlx5_wq_cyc_ctr2ix(wq, ix + i);
+		int base = j << info->log_num_frags;
+		struct mlx5e_wqe_frag_info *frag;
+		struct mlx5e_rx_wqe_cyc *wqe;
+		struct xdp_buff **buffs;
+		u32 n, f;
+
+		frag = &rq->wqe.frags[base];
+		buffs = frag->xskp;
+		n = xsk_buff_alloc_batch(rq->xsk_pool, buffs, info->num_frags);
+		for (; n < info->num_frags; n++) {
+			buffs[n] = xsk_buff_alloc(rq->xsk_pool);
+			if (unlikely(!buffs[n])) {
+				while (n)
+					xsk_buff_free(buffs[--n]);
+				return i;
+			}
+		}
+
+		wqe = mlx5_wq_cyc_get_wqe(wq, j);
+		for (f = 0; f < n; f++) {
+			dma_addr_t addr = xsk_buff_xdp_get_dma(buffs[f]);
+
+			wqe->data[f].addr = cpu_to_be64(addr);
+			frag[f].flags &= ~BIT(MLX5E_WQE_FRAG_SKIP_RELEASE);
+		}
+	}
+
+	return i;
+}
+
 int mlx5e_xsk_alloc_rx_wqes_batched(struct mlx5e_rq *rq, u16 ix, int wqe_bulk)
 {
 	struct mlx5_wq_cyc *wq = &rq->wqe.wq;
 	struct xdp_buff **buffs;
 	u32 contig, alloc;
 	int i;
+
+	if (rq->wqe.info.num_frags > 1)
+		return mlx5e_xsk_alloc_rx_sg(rq, ix, wqe_bulk);
 
 	/* Each rq->wqe.frags->xskp is 1:1 mapped to an element inside the
 	 * rq->wqe.alloc_units->xsk_buffs array allocated here.
@@ -204,6 +245,9 @@ int mlx5e_xsk_alloc_rx_wqes(struct mlx5e_rq *rq, u16 ix, int wqe_bulk)
 {
 	struct mlx5_wq_cyc *wq = &rq->wqe.wq;
 	int i;
+
+	if (rq->wqe.info.num_frags > 1)
+		return mlx5e_xsk_alloc_rx_sg(rq, ix, wqe_bulk);
 
 	for (i = 0; i < wqe_bulk; i++) {
 		int j = mlx5_wq_cyc_ctr2ix(wq, ix + i);
@@ -306,6 +350,64 @@ struct sk_buff *mlx5e_xsk_skb_from_cqe_mpwrq_linear(struct mlx5e_rq *rq,
 	return mlx5e_xsk_construct_skb(rq, &mxbuf->xdp);
 }
 
+static struct sk_buff *mlx5e_xsk_rx_sg(struct mlx5e_rq *rq,
+				       struct mlx5e_wqe_frag_info *wi,
+				       struct mlx5_cqe64 *cqe, u32 len)
+{
+	struct mlx5e_rq_frags_info *info = &rq->wqe.info;
+	struct mlx5e_xdp_buff *mxbuf = xsk_buff_to_mxbuf(*wi->xskp);
+	struct xdp_buff *head = &mxbuf->xdp;
+	struct bpf_prog *prog;
+	struct sk_buff *skb;
+	u32 head_len;
+	int i;
+
+	head_len = info->arr[0].frag_size;
+	xsk_buff_set_size(head, head_len);
+	xsk_buff_dma_sync_for_cpu(head);
+	wi->flags |= BIT(MLX5E_WQE_FRAG_SKIP_RELEASE);
+
+	for (i = 1, len -= head_len; len; i++) {
+		struct xdp_buff *frag = *wi[i].xskp;
+		u32 size = min_t(u32, len, info->arr[i].frag_size);
+
+		wi[i].flags |= BIT(MLX5E_WQE_FRAG_SKIP_RELEASE);
+		if (unlikely(frag == head))
+			goto free_head;
+
+		xsk_buff_set_size(frag, size);
+		xsk_buff_dma_sync_for_cpu(frag);
+		if (unlikely(!xsk_buff_add_frag(head, frag)))
+			goto free_head;
+		len -= size;
+	}
+
+	mxbuf->rq = rq;
+	mxbuf->cqe = cqe;
+	net_prefetch(head->data);
+
+	prog = rcu_dereference(rq->xdp_prog);
+	if (likely(prog && mlx5e_xdp_handle(rq, prog, mxbuf))) {
+		if (__test_and_clear_bit(MLX5E_RQ_FLAG_XDP_XMIT, rq->flags))
+			return NULL;
+		goto free_head;
+	}
+
+	skb = xdp_build_skb_from_zc(head);
+	if (unlikely(!skb)) {
+		rq->stats->buff_alloc_err++;
+		goto free_head;
+	}
+
+	/* The mlx5 CQE path sets the skb protocol after processing VLAN. */
+	skb_push(skb, ETH_HLEN);
+	return skb;
+
+free_head:
+	xsk_buff_free(head);
+	return NULL;
+}
+
 struct sk_buff *mlx5e_xsk_skb_from_cqe_linear(struct mlx5e_rq *rq,
 					      struct mlx5e_wqe_frag_info *wi,
 					      struct mlx5_cqe64 *cqe,
@@ -313,6 +415,14 @@ struct sk_buff *mlx5e_xsk_skb_from_cqe_linear(struct mlx5e_rq *rq,
 {
 	struct mlx5e_xdp_buff *mxbuf = xsk_buff_to_mxbuf(*wi->xskp);
 	struct bpf_prog *prog;
+
+	if (unlikely(cqe_bcnt > rq->hw_mtu)) {
+		rq->stats->oversize_pkts_sw_drop++;
+		return NULL;
+	}
+
+	if (cqe_bcnt > rq->wqe.info.arr[0].frag_size)
+		return mlx5e_xsk_rx_sg(rq, wi, cqe, cqe_bcnt);
 
 	/* wi->offset is not used in this function, because xdp->data and the
 	 * DMA address point directly to the necessary place. Furthermore, the
