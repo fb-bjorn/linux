@@ -145,6 +145,7 @@ static int xdp_umem_account_pages(struct xdp_umem *umem)
 		XDP_UMEM_UNALIGNED_CHUNK_FLAG | \
 		XDP_UMEM_TX_SW_CSUM | \
 		XDP_UMEM_TX_METADATA_LEN | \
+		XDP_UMEM_EXPLICIT_RETURN | \
 	0)
 
 static int xdp_umem_reg(struct xdp_umem *umem, struct xdp_umem_reg *mr)
@@ -196,6 +197,10 @@ static int xdp_umem_reg(struct xdp_umem *umem, struct xdp_umem_reg *mr)
 		return -EINVAL;
 
 	if (headroom > chunk_size - XDP_PACKET_HEADROOM - 128)
+		return -EINVAL;
+
+	if (mr->flags & XDP_UMEM_EXPLICIT_RETURN &&
+	    (unaligned_chunks || chunk_size != PAGE_SIZE || headroom))
 		return -EINVAL;
 
 	if (mr->flags & XDP_UMEM_TX_METADATA_LEN) {
