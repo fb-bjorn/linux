@@ -16574,19 +16574,8 @@ static int bnxt_queue_mem_alloc(struct net_device *dev,
 	bnxt_init_one_rx_ring_rxbd(bp, clone);
 	bnxt_init_one_rx_agg_ring_rxbd(bp, clone);
 
-	bnxt_alloc_one_rx_ring_skb(bp, clone, idx);
-	if (bp->flags & BNXT_FLAG_AGG_RINGS)
-		bnxt_alloc_one_rx_ring_netmem(bp, clone, idx);
-	if (bp->flags & BNXT_FLAG_TPA) {
-		rc = bnxt_alloc_one_tpa_info_data(bp, clone);
-		if (rc)
-			goto err_free_rx_ring_skbs;
-	}
-
 	return 0;
 
-err_free_rx_ring_skbs:
-	bnxt_free_one_rx_ring_skbs(bp, clone);
 err_free_tpa_info:
 	bnxt_free_one_tpa_info(bp, clone);
 err_free_rx_agg_ring:
@@ -16611,7 +16600,6 @@ static void bnxt_queue_mem_free(struct net_device *dev, void *qmem)
 	struct bnxt *bp = netdev_priv(dev);
 	struct bnxt_ring_struct *ring;
 
-	bnxt_free_one_rx_ring_skbs(bp, rxr);
 	bnxt_free_one_tpa_info(bp, rxr);
 
 	xdp_rxq_info_unreg(&rxr->xdp_rxq);
@@ -16688,9 +16676,9 @@ static void bnxt_copy_rx_ring(struct bnxt *bp,
 	dst->rx_agg_bmap = src->rx_agg_bmap;
 }
 
-/* Takes RX queue @idx off the VNICs, frees its firmware rings and
- * disables its NAPI, as a stopped queue is. A start that failed part way
- * calls this too, so only what is there gets freed.
+/* Takes RX queue @idx off the VNICs, frees its firmware rings, disables
+ * its NAPI and returns its buffers, as a stopped queue is. A start that
+ * failed part way calls this too, so only what is there gets freed.
  */
 static void bnxt_queue_quiesce(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 			       int idx)
@@ -16734,6 +16722,13 @@ static void bnxt_queue_quiesce(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 		bnxt_clear_one_cp_ring(bp, rxr->rx_cpr);
 	}
 	bnxt_db_nq(bp, &cpr->cp_db, cpr->cp_raw_cons);
+
+	/* Return the buffers, and leave empty rings that a start fills */
+	bnxt_free_one_rx_ring_skbs(bp, rxr);
+	rxr->rx_prod = 0;
+	rxr->rx_agg_prod = 0;
+	rxr->rx_sw_agg_prod = 0;
+	rxr->rx_next_cons = 0;
 }
 
 static int bnxt_queue_start(struct net_device *dev,
@@ -16766,6 +16761,19 @@ static int bnxt_queue_start(struct net_device *dev,
 
 	bnapi = rxr->bnapi;
 	cpr = &bnapi->cp_ring;
+
+	/* Fill the rings while the NAPI is still disabled. TPA must fill
+	 * completely, so it goes first. A restart of the old queue then takes
+	 * back the pages that its stop just freed.
+	 */
+	if (bp->flags & BNXT_FLAG_TPA) {
+		rc = bnxt_alloc_one_tpa_info_data(bp, rxr);
+		if (rc)
+			goto err_stop;
+	}
+	bnxt_alloc_one_rx_ring_skb(bp, rxr, idx);
+	if (bp->flags & BNXT_FLAG_AGG_RINGS)
+		bnxt_alloc_one_rx_ring_netmem(bp, rxr, idx);
 
 	/* All rings have been reserved and previously allocated.
 	 * Reallocating with the same parameters should never fail.
@@ -16822,6 +16830,7 @@ static int bnxt_queue_start(struct net_device *dev,
 err_hwrm:
 	netdev_err(bp->dev, "Unexpected HWRM error during queue start rc: %d\n",
 		   rc);
+err_stop:
 	/* Leave the queue stopped and holding nothing of @qmem, so that the
 	 * core can start the old queue again and free @qmem
 	 */
