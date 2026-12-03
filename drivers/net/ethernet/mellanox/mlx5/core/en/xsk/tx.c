@@ -139,6 +139,13 @@ bool mlx5e_xsk_tx(struct mlx5e_xdpsq *sq, unsigned int budget)
 	return !(budget && work_done);
 }
 
+/* TX descriptors that one poll takes with explicit return. Each batch gets
+ * a doorbell and a completion, so the device sends while the NAPI posts the
+ * next one, and the completion ring frees up in steps rather than all at
+ * once. Above a busy-poll batch, so that a kick stays one poll.
+ */
+#define MLX5E_XSK_MP_TX_BATCH 512
+
 /* TX with explicit return on the RQ, see xsk_mp_tx_pool(): whole packets,
  * with a data segment per descriptor. An empty head takes none, and gives
  * the packet its metadata.
@@ -160,6 +167,7 @@ bool mlx5e_xsk_mp_tx(struct mlx5e_xdpsq *sq, struct xsk_buff_pool *pool,
 	 */
 	room = mlx5_wq_cyc_get_size(&sq->wq) - (u16)(sq->pc - sq->cc);
 	room = room > sq->stop_room ? (room - sq->stop_room) / 2 : 0;
+	room = min(room, MLX5E_XSK_MP_TX_BATCH);
 	n = xsk_mp_tx_peek(pool, room);
 
 	txd.sinfo = &sinfo;
