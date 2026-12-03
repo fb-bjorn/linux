@@ -119,27 +119,24 @@ static void __bnxt_xmit_xdp_redirect(struct bnxt *bp,
 	dma_unmap_len_set(tx_buf, len, len);
 }
 
-/* TX descriptors of an AF_XDP socket with explicit return go on
- * the XDP ring, see xsk_mp_tx_pool()
+/* TX descriptors that a batch takes with explicit return. Each batch asks
+ * for a completion, so the default ring of 511 holds four, and the device
+ * sends one while the NAPI posts the next.
  */
-void bnxt_xsk_tx(struct bnxt *bp, struct bnxt_napi *bnapi)
+#define BNXT_XSK_TX_BATCH	128
+
+/* Posts up to @max TX descriptors of @pool as a batch, see bnxt_xsk_tx() */
+static u32 bnxt_xsk_tx_batch(struct bnxt *bp, struct bnxt_tx_ring_info *txr,
+			     struct xsk_buff_pool *pool, u32 max)
 {
-	struct bnxt_tx_ring_info *txr = bnapi->tx_ring[0];
 	u32 i, n, bds, flags, len, heads;
 	struct bnxt_sw_tx_bd *tx_buf;
-	struct xsk_buff_pool *pool;
 	struct xdp_desc *desc;
 	struct tx_bd *txbd;
 	dma_addr_t dma;
 	u16 head, prod;
 
-	pool = xsk_mp_tx_pool(bnapi->rx_ring->page_pool);
-	if (!pool || READ_ONCE(txr->dev_state) == BNXT_DEV_STATE_CLOSING)
-		return;
-
-	/* bnxt_xdp_xmit() of any CPU may share the ring */
-	spin_lock(&txr->xdp_tx_lock);
-	n = xsk_mp_tx_peek(pool, bnxt_tx_avail(bp, txr));
+	n = xsk_mp_tx_peek(pool, max);
 	head = txr->tx_prod;
 	/* A BD per descriptor. Only the last packet asks for a completion:
 	 * it moves the consumer past the packets before it.
@@ -185,6 +182,29 @@ void bnxt_xsk_tx(struct bnxt *bp, struct bnxt_napi *bnapi)
 		wmb();
 		bnxt_db_write(bp, &txr->tx_db, txr->tx_prod);
 	}
+	return n;
+}
+
+/* TX descriptors of an AF_XDP socket with explicit return go on
+ * the XDP ring, see xsk_mp_tx_pool()
+ */
+void bnxt_xsk_tx(struct bnxt *bp, struct bnxt_napi *bnapi)
+{
+	struct bnxt_tx_ring_info *txr = bnapi->tx_ring[0];
+	struct xsk_buff_pool *pool;
+	u32 max, n;
+
+	pool = xsk_mp_tx_pool(bnapi->rx_ring->page_pool);
+	if (!pool || READ_ONCE(txr->dev_state) == BNXT_DEV_STATE_CLOSING)
+		return;
+
+	/* bnxt_xdp_xmit() of any CPU may share the ring */
+	spin_lock(&txr->xdp_tx_lock);
+	/* Until the ring is full or a batch comes short */
+	do {
+		max = min_t(u32, bnxt_tx_avail(bp, txr), BNXT_XSK_TX_BATCH);
+		n = bnxt_xsk_tx_batch(bp, txr, pool, max);
+	} while (n && n == max);
 	spin_unlock(&txr->xdp_tx_lock);
 }
 
