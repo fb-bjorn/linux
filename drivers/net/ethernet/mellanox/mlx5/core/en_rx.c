@@ -70,6 +70,11 @@ static struct sk_buff *
 mlx5e_skb_from_cqe_mpwrq_nonlinear(struct mlx5e_rq *rq, struct mlx5e_mpw_info *wi,
 				   struct mlx5_cqe64 *cqe, u16 cqe_bcnt, u32 head_offset,
 				   u32 page_idx);
+static struct sk_buff *
+mlx5e_skb_from_cqe_mpwrq_linear_xo(struct mlx5e_rq *rq,
+				   struct mlx5e_mpw_info *wi,
+				   struct mlx5_cqe64 *cqe, u16 cqe_bcnt,
+				   u32 head_offset, u32 page_idx);
 static void mlx5e_handle_rx_cqe(struct mlx5e_rq *rq, struct mlx5_cqe64 *cqe);
 static void mlx5e_handle_rx_cqe_mpwrq(struct mlx5e_rq *rq, struct mlx5_cqe64 *cqe);
 static void mlx5e_handle_rx_cqe_mpwrq_shampo(struct mlx5e_rq *rq, struct mlx5_cqe64 *cqe);
@@ -2094,10 +2099,17 @@ mlx5e_skb_from_cqe_mpwrq_nonlinear(struct mlx5e_rq *rq, struct mlx5e_mpw_info *w
 	return skb;
 }
 
-static struct sk_buff *
-mlx5e_skb_from_cqe_mpwrq_linear(struct mlx5e_rq *rq, struct mlx5e_mpw_info *wi,
-				struct mlx5_cqe64 *cqe, u16 cqe_bcnt, u32 head_offset,
-				u32 page_idx)
+/* An RQ of an XDP-only memory provider has only its net_iovs, see
+ * mlx5e_rq_set_xdp_only(). A constant @xdp_only keeps the test out of RQs
+ * of system pages.
+ */
+/* Inlined into each handler below, so xdp_only is a compile-time constant */
+static __always_inline struct sk_buff *
+__mlx5e_skb_from_cqe_mpwrq_linear(struct mlx5e_rq *rq,
+				  struct mlx5e_mpw_info *wi,
+				  struct mlx5_cqe64 *cqe, u16 cqe_bcnt,
+				  u32 head_offset, u32 page_idx,
+				  const bool xdp_only)
 {
 	struct mlx5e_frag_page *frag_page = &wi->alloc_units.frag_pages[page_idx];
 	u16 rx_headroom = rq->buff.headroom;
@@ -2107,7 +2119,6 @@ mlx5e_skb_from_cqe_mpwrq_linear(struct mlx5e_rq *rq, struct mlx5e_mpw_info *wi,
 	void *va, *data;
 	dma_addr_t addr;
 	u32 frag_size;
-	bool xdp_only;
 
 	/* Check packet size. Note LRO doesn't use linear SKB */
 	if (unlikely(cqe_bcnt > rq->hw_mtu)) {
@@ -2125,7 +2136,6 @@ mlx5e_skb_from_cqe_mpwrq_linear(struct mlx5e_rq *rq, struct mlx5e_mpw_info *wi,
 	/* The kernel reads an XDP-only head only if the program does, and a
 	 * prefetch may cost a page walk
 	 */
-	xdp_only = netmem_is_net_iov(frag_page->netmem);
 	if (!xdp_only)
 		net_prefetch(data);
 
@@ -2169,6 +2179,35 @@ mlx5e_skb_from_cqe_mpwrq_linear(struct mlx5e_rq *rq, struct mlx5e_mpw_info *wi,
 	frag_page->frags++;
 
 	return skb;
+}
+
+static struct sk_buff *
+mlx5e_skb_from_cqe_mpwrq_linear(struct mlx5e_rq *rq, struct mlx5e_mpw_info *wi,
+				struct mlx5_cqe64 *cqe, u16 cqe_bcnt,
+				u32 head_offset, u32 page_idx)
+{
+	return __mlx5e_skb_from_cqe_mpwrq_linear(rq, wi, cqe, cqe_bcnt,
+						 head_offset, page_idx, false);
+}
+
+static struct sk_buff *
+mlx5e_skb_from_cqe_mpwrq_linear_xo(struct mlx5e_rq *rq,
+				   struct mlx5e_mpw_info *wi,
+				   struct mlx5_cqe64 *cqe, u16 cqe_bcnt,
+				   u32 head_offset, u32 page_idx)
+{
+	return __mlx5e_skb_from_cqe_mpwrq_linear(rq, wi, cqe, cqe_bcnt,
+						 head_offset, page_idx, true);
+}
+
+/* An XDP-only memory provider backs the page pool of @rq, which then
+ * receives into its net_iovs only
+ */
+void mlx5e_rq_set_xdp_only(struct mlx5e_rq *rq)
+{
+	if (rq->mpwqe.skb_from_cqe_mpwrq == mlx5e_skb_from_cqe_mpwrq_linear)
+		rq->mpwqe.skb_from_cqe_mpwrq =
+			mlx5e_skb_from_cqe_mpwrq_linear_xo;
 }
 
 static struct sk_buff *
@@ -2398,10 +2437,11 @@ static void mlx5e_handle_rx_cqe_mpwrq(struct mlx5e_rq *rq, struct mlx5_cqe64 *cq
 
 	cqe_bcnt = mpwrq_get_cqe_byte_cnt(cqe);
 
-	skb = INDIRECT_CALL_3(rq->mpwqe.skb_from_cqe_mpwrq,
+	skb = INDIRECT_CALL_4(rq->mpwqe.skb_from_cqe_mpwrq,
 			      mlx5e_skb_from_cqe_mpwrq_linear,
 			      mlx5e_skb_from_cqe_mpwrq_nonlinear,
 			      mlx5e_xsk_skb_from_cqe_mpwrq_linear,
+			      mlx5e_skb_from_cqe_mpwrq_linear_xo,
 			      rq, wi, cqe, cqe_bcnt, head_offset,
 			      page_idx);
 	if (!skb)

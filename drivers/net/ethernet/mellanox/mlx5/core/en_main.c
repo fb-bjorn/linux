@@ -1050,6 +1050,8 @@ static int mlx5e_alloc_rq(struct mlx5e_params *params,
 							 MEM_TYPE_PAGE_POOL, rq->page_pool);
 			if (err)
 				goto err_destroy_page_pool;
+			if (rq->xdp_rxq.xdp_only_area)
+				mlx5e_rq_set_xdp_only(rq);
 		}
 	}
 
