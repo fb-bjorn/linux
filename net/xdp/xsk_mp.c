@@ -996,7 +996,8 @@ EXPORT_SYMBOL_GPL(xsk_mp_tx_pool);
 /**
  * xsk_mp_tx_peek - take TX descriptors for the NAPI of a provider's queue
  * @pool: pool from xsk_mp_tx_pool()
- * @max: free slots in the TX ring
+ * @max: most descriptors to take, as free slots of the TX ring; a NAPI may
+ *	 peek more than once per poll
  *
  * As xsk_tx_peek_release_desc_batch(). Userspace kicks TX only while no
  * TX descriptor is in flight: completions run the NAPI otherwise.
