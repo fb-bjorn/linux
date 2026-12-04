@@ -162,12 +162,53 @@ err:
 	return -ENOMEM;
 }
 
+static int mlx5e_xsk_alloc_rx_sg(struct mlx5e_rq *rq, u16 ix, int bulk)
+{
+	struct mlx5e_rq_frags_info *info = &rq->wqe.info;
+	struct mlx5_wq_cyc *wq = &rq->wqe.wq;
+	int i;
+
+	for (i = 0; i < bulk; i++) {
+		int j = mlx5_wq_cyc_ctr2ix(wq, ix + i);
+		int base = j << info->log_num_frags;
+		struct mlx5e_wqe_frag_info *frag;
+		struct mlx5e_rx_wqe_cyc *wqe;
+		struct xdp_buff **buffs;
+		u32 n, f;
+
+		frag = &rq->wqe.frags[base];
+		buffs = frag->xskp;
+		n = xsk_buff_alloc_batch(rq->xsk_pool, buffs, info->num_frags);
+		for (; n < info->num_frags; n++) {
+			buffs[n] = xsk_buff_alloc(rq->xsk_pool);
+			if (unlikely(!buffs[n])) {
+				while (n)
+					xsk_buff_free(buffs[--n]);
+				return i;
+			}
+		}
+
+		wqe = mlx5_wq_cyc_get_wqe(wq, j);
+		for (f = 0; f < n; f++) {
+			dma_addr_t addr = xsk_buff_xdp_get_dma(buffs[f]);
+
+			wqe->data[f].addr = cpu_to_be64(addr);
+			frag[f].flags &= ~BIT(MLX5E_WQE_FRAG_SKIP_RELEASE);
+		}
+	}
+
+	return i;
+}
+
 int mlx5e_xsk_alloc_rx_wqes_batched(struct mlx5e_rq *rq, u16 ix, int wqe_bulk)
 {
 	struct mlx5_wq_cyc *wq = &rq->wqe.wq;
 	struct xdp_buff **buffs;
 	u32 contig, alloc;
 	int i;
+
+	if (rq->wqe.info.num_frags > 1)
+		return mlx5e_xsk_alloc_rx_sg(rq, ix, wqe_bulk);
 
 	/* Each rq->wqe.frags->xskp is 1:1 mapped to an element inside the
 	 * rq->wqe.alloc_units->xsk_buffs array allocated here.
@@ -204,6 +245,9 @@ int mlx5e_xsk_alloc_rx_wqes(struct mlx5e_rq *rq, u16 ix, int wqe_bulk)
 {
 	struct mlx5_wq_cyc *wq = &rq->wqe.wq;
 	int i;
+
+	if (rq->wqe.info.num_frags > 1)
+		return mlx5e_xsk_alloc_rx_sg(rq, ix, wqe_bulk);
 
 	for (i = 0; i < wqe_bulk; i++) {
 		int j = mlx5_wq_cyc_ctr2ix(wq, ix + i);
