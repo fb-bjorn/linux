@@ -730,7 +730,9 @@ again:
 	goto again;
 }
 
-u32 xsk_tx_peek_release_desc_batch(struct xsk_buff_pool *pool, u32 nb_pkts)
+/* Return posted descriptors; optionally report all descriptors consumed. */
+u32 xsk_tx_peek_release_batch(struct xsk_buff_pool *pool, u32 max_descs,
+			      u32 *consumed)
 {
 	struct xsk_tx_batch batch = {};
 	struct xdp_sock *xs;
@@ -745,34 +747,36 @@ u32 xsk_tx_peek_release_desc_batch(struct xsk_buff_pool *pool, u32 nb_pkts)
 	if (!xs)
 		goto out;
 
-	nb_pkts = min(nb_pkts, pool->tx_descs_nentries);
-	if (!nb_pkts)
+	max_descs = min(max_descs, pool->tx_descs_nentries);
+	if (!max_descs)
 		goto out;
 
 	umem_shared = !list_is_singular(&pool->xsk_tx_list);
 
 	/* This is the backpressure mechanism for the Tx path. Try to
-	 * reserve space in the completion queue for all packets, but
+	 * reserve space in the completion queue for the whole batch, but
 	 * if there are fewer slots available, just process that many
-	 * packets. This avoids having to implement any buffering in
+	 * descriptors. This avoids having to implement any buffering in
 	 * the Tx path.
 	 */
-	nb_pkts = xskq_prod_nb_free(pool->cq, nb_pkts);
-	if (!nb_pkts)
+	max_descs = xskq_prod_nb_free(pool->cq, max_descs);
+	if (!max_descs)
 		goto out;
 
 	batch = umem_shared ?
-		xsk_tx_peek_release_shared_desc_batch(pool, nb_pkts) :
+		xsk_tx_peek_release_shared_desc_batch(pool, max_descs) :
 		__xsk_tx_peek_release_desc_batch(pool, xs,
 						 pool->tx_descs,
-						 nb_pkts);
+						 max_descs);
 	xsk_tx_commit_batch(pool, &batch);
 
 out:
 	rcu_read_unlock();
+	if (consumed)
+		*consumed = xsk_tx_batch_cq_descs(&batch);
 	return batch.tx_descs;
 }
-EXPORT_SYMBOL(xsk_tx_peek_release_desc_batch);
+EXPORT_SYMBOL(xsk_tx_peek_release_batch);
 
 static int xsk_wakeup(struct xdp_sock *xs, u8 flags)
 {
