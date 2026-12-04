@@ -43,5 +43,7 @@ struct sk_buff *bnxt_xdp_build_skb(struct bnxt *bp, struct sk_buff *skb,
 				   struct xdp_buff *xdp);
 int bnxt_xdp_rx_hash(const struct xdp_md *ctx, u32 *hash,
 		     enum xdp_rss_hash_type *rss_type);
+int bnxt_xdp_rx_vlan_tag(const struct xdp_md *ctx, __be16 *vlan_proto,
+			 u16 *vlan_tci);
 
 #endif
