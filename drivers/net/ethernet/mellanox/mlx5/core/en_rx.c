@@ -782,17 +782,21 @@ INDIRECT_CALLABLE_SCOPE bool mlx5e_post_rx_wqes(struct mlx5e_rq *rq)
 
 	if (!rq->xsk_pool) {
 		count = mlx5e_refill_rx_wqes(rq, head, wqe_bulk);
-	} else if (likely(!dma_dev_need_sync(rq->pdev))) {
-		mlx5e_xsk_free_rx_wqes(rq, head, wqe_bulk);
-		count = mlx5e_xsk_alloc_rx_wqes_batched(rq, head, wqe_bulk);
 	} else {
-		mlx5e_xsk_free_rx_wqes(rq, head, wqe_bulk);
-		/* If dma_need_sync is true, it's more efficient to call
-		 * xsk_buff_alloc in a loop, rather than xsk_buff_alloc_batch,
-		 * because the latter does the same check and returns only one
-		 * frame.
-		 */
-		count = mlx5e_xsk_alloc_rx_wqes(rq, head, wqe_bulk);
+		u16 reclaimed = rq->wqe.xsk_reclaimed;
+
+		/* Walk only newly completed WQEs on a FILL ring retry. */
+		if (reclaimed < wqe_bulk)
+			mlx5e_xsk_free_rx_wqes(rq, head + reclaimed,
+					       wqe_bulk - reclaimed);
+
+		if (likely(!dma_dev_need_sync(rq->pdev)))
+			count = mlx5e_xsk_alloc_rx_wqes_batched(rq, head,
+								wqe_bulk);
+		else
+			count = mlx5e_xsk_alloc_rx_wqes(rq, head, wqe_bulk);
+
+		rq->wqe.xsk_reclaimed = max_t(u16, reclaimed, wqe_bulk) - count;
 	}
 
 	mlx5_wq_cyc_push_n(wq, count);

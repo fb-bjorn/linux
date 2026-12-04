@@ -390,6 +390,7 @@ static inline void mlx5e_rqwq_reset(struct mlx5e_rq *rq)
 		rq->mpwqe.actual_wq_head = 0;
 	} else {
 		mlx5_wq_cyc_reset(&rq->wqe.wq);
+		rq->wqe.xsk_reclaimed = 0;
 	}
 }
 

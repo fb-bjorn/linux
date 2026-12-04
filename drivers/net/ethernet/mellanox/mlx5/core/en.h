@@ -677,6 +677,7 @@ struct mlx5e_rq {
 			union mlx5e_alloc_units    *alloc_units;
 			struct mlx5e_rq_frags_info  info;
 			mlx5e_fp_skb_from_cqe       skb_from_cqe;
+			u16                       xsk_reclaimed;
 		} wqe;
 		struct {
 			struct mlx5_wq_ll      wq;
