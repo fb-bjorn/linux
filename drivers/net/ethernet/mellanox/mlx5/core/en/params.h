@@ -6,10 +6,14 @@
 
 #include "en.h"
 
+#define MLX5E_XSK_MAX_SEGS MLX5E_MAX_RX_FRAGS
+
 struct mlx5e_xsk_param {
 	u16 headroom;
 	u32 chunk_size;
+	u32 frame_size;
 	bool unaligned;
+	u8 sg;
 };
 
 struct mlx5e_rq_opt_param {
@@ -31,6 +35,13 @@ struct mlx5e_rq_param {
 	struct mlx5e_rq_frags_info frags_info;
 	u32                        xdp_frag_size;
 };
+
+static inline u8 mlx5e_rq_param_type(const struct mlx5e_rq_param *param)
+{
+	const void *wq = MLX5_ADDR_OF(rqc, param->rqc, wq);
+
+	return MLX5_GET(wq, wq, wq_type);
+}
 
 struct mlx5e_sq_param {
 	struct mlx5e_cq_param      cqp;
@@ -148,10 +159,10 @@ int mlx5e_build_channel_param(struct mlx5_core_dev *mdev,
 			      struct netdev_queue_config *qcfg,
 			      struct mlx5e_channel_param *cparam);
 
-void mlx5e_build_xsk_channel_param(struct mlx5_core_dev *mdev,
-				   struct mlx5e_params *params,
-				   struct mlx5e_xsk_param *xsk,
-				   struct mlx5e_channel_param *cparam);
+int mlx5e_build_xsk_channel_param(struct mlx5_core_dev *mdev,
+				  struct mlx5e_params *params,
+				  struct mlx5e_xsk_param *xsk,
+				  struct mlx5e_channel_param *cparam);
 
 u16 mlx5e_calc_sq_stop_room(struct mlx5_core_dev *mdev, struct mlx5e_params *params);
 int mlx5e_validate_params(struct mlx5_core_dev *mdev, struct mlx5e_params *params);
