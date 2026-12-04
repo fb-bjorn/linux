@@ -4590,6 +4590,8 @@ void mlx5e_set_xdp_feature(struct mlx5e_priv *priv)
 		val |= NETDEV_XDP_ACT_NDO_XMIT |
 			NETDEV_XDP_ACT_NDO_XMIT_SG;
 
+	netdev->xdp_zc_max_segs = val & NETDEV_XDP_ACT_XSK_ZEROCOPY ?
+				 MLX5E_XSK_MAX_SEGS : 1;
 	xdp_set_features_flag_locked(netdev, val);
 }
 
