@@ -34,6 +34,12 @@ them for IPv6, the case runs over IPv4. NETIF thus needs RSS, and both hosts
 ntuple filters. The cases in RING_SIZES set the rings that they test with
 ethtool -G.
 
+With NETIF, each case that tests the rx role also runs with the local
+endpoint receiving in drv mode with explicit chunk return
+(XDP_UMEM_EXPLICIT_RETURN), e.g. test_xsk.er_SEND_RECEIVE. Both endpoints
+take -D, as the sender paces for it. They skip the case if NETIF cannot back
+the queue with an XDP-only memory provider.
+
 The UNALIGNED cases need 32 huge pages of 2 MiB on both hosts, and are
 expected failures without them.
 """
@@ -74,8 +80,10 @@ HUGEPAGES = "/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages"
 MAX_SKB_FRAGS = "/proc/sys/net/core/max_skb_frags"
 # What xskxceiver takes when it cannot read MAX_SKB_FRAGS.
 DEFAULT_SKB_FRAGS = 17
-# The ip link option that detaches the XDP program of an endpoint mode.
-XDP_OFF = {"skb": "xdpgeneric off", "drv": "xdpdrv off", "zc": "xdpdrv off"}
+# The ip link option that detaches the XDP program of an endpoint mode, er
+# being drv mode with explicit chunk return.
+XDP_OFF = {"skb": "xdpgeneric off", "drv": "xdpdrv off", "zc": "xdpdrv off",
+           "er": "xdpdrv off"}
 # Why a case cannot pass over veth, by the mode, None for any, and the name.
 VETH_XFAIL = {
     # Generic XDP leaves no room to grow the tail, so the RX endpoint skips.
@@ -134,6 +142,9 @@ def _get_cases(cfg):
         for direction in roles.split():
             case = Case("zc", direction, int(test_id), name)
             ret.append(KsftNamedVariant(f"{direction}_{name}", case))
+        if "rx" in roles.split():
+            case = Case("er", "rx", int(test_id), name)
+            ret.append(KsftNamedVariant(f"er_{name}", case))
     return ret
 
 
@@ -228,12 +239,14 @@ def _steer(cfg, queue, udp_port, ctrl_port):
     raise KsftSkipEx("the hosts reject the ntuple rules of the test")
 
 
-def _setup_nic(cfg, udp_port, ctrl_port):
+def _setup_nic(cfg, case, udp_port, ctrl_port):
     """Take the last queue with both an RX and a TX ring out of RSS and steer
     the flows of a case until it ends. Return the queue and the frags per
     packet that the DUT takes in zero-copy mode."""
     dev = cfg.netnl.dev_get({"ifindex": cfg.ifindex})
-    if "xsk-zerocopy" not in dev["xdp-features"]:
+    # Explicit return needs no zero-copy support; xskxceiver skips if the
+    # bind fails.
+    if case.mode == "zc" and "xsk-zerocopy" not in dev["xdp-features"]:
         raise KsftSkipEx(f"{cfg.ifname} does not support AF_XDP zero-copy")
 
     req = {"header": {"dev-index": cfg.ifindex}}
@@ -361,7 +374,7 @@ def _test(cfg, case, busy_poll):
         queue, max_frags = 0, _setup_veth(case)
     else:
         timeout, xsk_timeout = NIC_CASE_TIMEOUT, NIC_XSK_TIMEOUT
-        queue, max_frags = _setup_nic(cfg, udp_port, ctrl_port)
+        queue, max_frags = _setup_nic(cfg, case, udp_port, ctrl_port)
 
     if busy_poll:
         # So that SO_PREFER_BUSY_POLL of xskxceiver -b keeps the IRQs masked.
@@ -392,12 +405,13 @@ def _test(cfg, case, busy_poll):
             "-t", str(case.test_id),
             "--udp-port", str(udp_port),
             "--max-frags", str(max_frags),
-            "--timeout", str(xsk_timeout)]
+            "--timeout", str(xsk_timeout),
+            *(["-D"] if case.mode == "er" else [])]
     local = ["timeout", "-k", "5", str(timeout), str(cfg.bin_local),
              "-i", cfg.ifname,
              "--queue", str(queue),
              "--listen",
-             "-m", case.mode,
+             "-m", "drv" if case.mode == "er" else case.mode,
              "-e", case.direction,
              *(["-b"] if busy_poll else []),
              "--src-ip", cfg.addr,
