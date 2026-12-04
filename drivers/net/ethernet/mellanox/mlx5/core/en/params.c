@@ -1391,5 +1391,6 @@ int mlx5e_build_xsk_channel_param(struct mlx5_core_dev *mdev,
 		return err;
 
 	mlx5e_build_xdpsq_param(mdev, params, &cparam->xdp_sq);
+
 	return 0;
 }

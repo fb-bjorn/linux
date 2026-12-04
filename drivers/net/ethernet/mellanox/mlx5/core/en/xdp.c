@@ -695,6 +695,16 @@ mlx5e_xmit_xdp_frame(struct mlx5e_xdpsq *sq, struct mlx5e_xmit_data *xdptxd,
 	return true;
 }
 
+/* A chained XSK packet needs a SEND WQE after any open MPWQE. */
+bool mlx5e_xmit_xsk_send(struct mlx5e_xdpsq *sq, struct mlx5e_xmit_data *xd,
+			 struct xsk_tx_metadata **meta)
+{
+	if (sq->mpwqe.wqe)
+		mlx5e_xdp_mpwqe_complete(sq);
+
+	return mlx5e_xmit_xdp_frame(sq, xd, 0, meta);
+}
+
 static void mlx5e_free_xdpsq_desc(struct mlx5e_xdpsq *sq,
 				  struct mlx5e_xdp_wqe_info *wi,
 				  u32 *xsk_frames,
