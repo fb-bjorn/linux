@@ -77,12 +77,15 @@ enum mlx5e_xdp_xmit_mode {
  *    num, page_1, page_2, ... , page_num.
  *
  * MLX5E_XDP_XMIT_MODE_XSK:
- *    frame.xsk_meta.
+ *    Descriptor count in the mode entry, then xsk_meta if enabled.
  */
 #define MLX5E_XDP_FIFO_ENTRIES2DS_MAX_RATIO 4
 
 union mlx5e_xdp_info {
-	enum mlx5e_xdp_xmit_mode mode;
+	struct {
+		u8 mode;
+		u8 xsk_ndescs;
+	};
 	union {
 		struct xdp_frame *xdpf;
 		dma_addr_t dma_addr;

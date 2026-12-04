@@ -769,6 +769,7 @@ static void mlx5e_free_xdpsq_desc(struct mlx5e_xdpsq *sq,
 				.cq = cq,
 			};
 
+			*xsk_frames += xdpi.xsk_ndescs;
 			if (xp_tx_metadata_enabled(sq->xsk_pool)) {
 				xdpi = mlx5e_xdpi_fifo_pop(xdpi_fifo);
 				compl = &xdpi.xsk_meta;
@@ -776,7 +777,6 @@ static void mlx5e_free_xdpsq_desc(struct mlx5e_xdpsq *sq,
 				xsk_tx_metadata_complete(compl, &mlx5e_xsk_tx_metadata_ops, &priv);
 			}
 
-			(*xsk_frames)++;
 			break;
 		}
 		default:

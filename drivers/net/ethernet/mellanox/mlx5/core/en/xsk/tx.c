@@ -40,47 +40,82 @@ int mlx5e_xsk_wakeup(struct net_device *dev, u32 qid, u32 flags)
 	return 0;
 }
 
-/* When TX fails (because of the size of the packet), we need to get completions
- * in order, so post a NOP to get a CQE. Since AF_XDP doesn't distinguish
- * between successful TX and errors, handling in mlx5e_poll_xdpsq_cq is the
- * same.
- */
-static void mlx5e_xsk_tx_post_err(struct mlx5e_xdpsq *sq,
-				  union mlx5e_xdp_info *xdpi)
+static void mlx5e_xsk_tx_push(struct mlx5e_xdpsq *sq, u8 ndescs,
+			      struct xsk_tx_metadata *meta)
 {
-	u16 pi = mlx5_wq_cyc_ctr2ix(&sq->wq, sq->pc);
-	struct mlx5e_xdp_wqe_info *wi = &sq->db.wqe_info[pi];
-	struct mlx5e_tx_wqe *nopwqe;
+	struct mlx5e_xdp_info_fifo *fifo = &sq->db.xdpi_fifo;
+	union mlx5e_xdp_info xdpi = {
+		.mode = MLX5E_XDP_XMIT_MODE_XSK,
+		.xsk_ndescs = ndescs,
+	};
 
+	mlx5e_xdpi_fifo_push(fifo, xdpi);
+	if (!xp_tx_metadata_enabled(sq->xsk_pool))
+		return;
+
+	XSK_TX_COMPL_FITS(void *);
+	xsk_tx_metadata_to_compl(meta, &xdpi.xsk_meta);
+	mlx5e_xdpi_fifo_push(fifo, xdpi);
+}
+
+/* Post a NOP to keep completions in order when a packet cannot be sent. */
+static void mlx5e_xsk_tx_post_err(struct mlx5e_xdpsq *sq, u8 ndescs)
+{
+	struct mlx5e_xdp_wqe_info *wi;
+	struct mlx5e_tx_wqe *nopwqe;
+	u16 pi;
+
+	if (sq->mpwqe.wqe)
+		mlx5e_xdp_mpwqe_complete(sq);
+
+	pi = mlx5_wq_cyc_ctr2ix(&sq->wq, sq->pc);
+	wi = &sq->db.wqe_info[pi];
 	wi->num_wqebbs = 1;
 	wi->num_pkts = 1;
 
 	nopwqe = mlx5e_post_nop(&sq->wq, sq->sqn, &sq->pc);
-	mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo, *xdpi);
-	if (xp_tx_metadata_enabled(sq->xsk_pool))
-		mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
-				     (union mlx5e_xdp_info) { .xsk_meta = {} });
+	mlx5e_xsk_tx_push(sq, ndescs, NULL);
 	sq->doorbell_cseg = &nopwqe->ctrl;
+}
+
+static void mlx5e_xsk_tx_one(struct mlx5e_xdpsq *sq,
+			     const struct xdp_desc *desc, int check_result)
+{
+	struct xsk_buff_pool *pool = sq->xsk_pool;
+	struct mlx5e_xmit_data xd = {};
+	struct xsk_tx_metadata *meta;
+	bool ret;
+
+	xd.dma_addr = xsk_buff_raw_get_dma(pool, desc->addr);
+	xd.data = xsk_buff_raw_get_data(pool, desc->addr);
+	xd.len = desc->len;
+	meta = xsk_buff_get_metadata(pool, desc->addr, desc->options);
+
+	xsk_buff_raw_dma_sync_for_device(pool, xd.dma_addr, xd.len);
+
+	ret = INDIRECT_CALL_2(sq->xmit_xdp_frame, mlx5e_xmit_xdp_frame_mpwqe,
+			      mlx5e_xmit_xdp_frame, sq, &xd,
+			      check_result, &meta);
+	if (unlikely(!ret)) {
+		mlx5e_xsk_tx_post_err(sq, 1);
+		return;
+	}
+
+	mlx5e_xsk_tx_push(sq, 1, meta);
 }
 
 bool mlx5e_xsk_tx(struct mlx5e_xdpsq *sq, unsigned int budget)
 {
 	struct xsk_buff_pool *pool = sq->xsk_pool;
-	struct xsk_tx_metadata *meta = NULL;
-	union mlx5e_xdp_info xdpi;
 	bool work_done = true;
 	bool flush = false;
-
-	xdpi.mode = MLX5E_XDP_XMIT_MODE_XSK;
 
 	for (; budget; budget--) {
 		int check_result = INDIRECT_CALL_2(sq->xmit_xdp_frame_check,
 						   mlx5e_xmit_xdp_frame_check_mpwqe,
 						   mlx5e_xmit_xdp_frame_check,
 						   sq);
-		struct mlx5e_xmit_data xdptxd = {};
 		struct xdp_desc desc;
-		bool ret;
 
 		if (unlikely(check_result < 0)) {
 			work_done = false;
@@ -96,35 +131,7 @@ bool mlx5e_xsk_tx(struct mlx5e_xdpsq *sq, unsigned int budget)
 			break;
 		}
 
-		xdptxd.dma_addr = xsk_buff_raw_get_dma(pool, desc.addr);
-		xdptxd.data = xsk_buff_raw_get_data(pool, desc.addr);
-		xdptxd.len = desc.len;
-		meta = xsk_buff_get_metadata(pool, desc.addr, desc.options);
-
-		xsk_buff_raw_dma_sync_for_device(pool, xdptxd.dma_addr, xdptxd.len);
-
-		ret = INDIRECT_CALL_2(sq->xmit_xdp_frame, mlx5e_xmit_xdp_frame_mpwqe,
-				      mlx5e_xmit_xdp_frame, sq, &xdptxd,
-				      check_result, &meta);
-		if (unlikely(!ret)) {
-			if (sq->mpwqe.wqe)
-				mlx5e_xdp_mpwqe_complete(sq);
-
-			mlx5e_xsk_tx_post_err(sq, &xdpi);
-		} else {
-			mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo, xdpi);
-			if (xp_tx_metadata_enabled(sq->xsk_pool)) {
-				struct xsk_tx_metadata_compl compl;
-
-				xsk_tx_metadata_to_compl(meta, &compl);
-				XSK_TX_COMPL_FITS(void *);
-
-				mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
-						     (union mlx5e_xdp_info)
-						     { .xsk_meta = compl });
-			}
-		}
-
+		mlx5e_xsk_tx_one(sq, &desc, check_result);
 		flush = true;
 	}
 
