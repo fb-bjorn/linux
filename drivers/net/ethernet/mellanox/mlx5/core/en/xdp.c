@@ -126,11 +126,11 @@ static inline bool
 mlx5e_xmit_xdp_buff(struct mlx5e_xdpsq *sq, struct mlx5e_rq *rq,
 		    struct xdp_buff *xdp)
 {
-	struct page *page = virt_to_page(xdp->data);
 	struct mlx5e_xmit_data_frags xdptxdf = {};
 	struct mlx5e_xmit_data *xdptxd;
 	struct xdp_frame *xdpf;
 	dma_addr_t dma_addr;
+	struct page *page;
 	int i;
 
 	xdpf = xdp_convert_buff_to_frame(xdp);
@@ -143,47 +143,12 @@ mlx5e_xmit_xdp_buff(struct mlx5e_xdpsq *sq, struct mlx5e_rq *rq,
 	xdptxd->has_frags = xdp_frame_has_frags(xdpf);
 
 	if (xdp->rxq->mem.type == MEM_TYPE_XSK_BUFF_POOL) {
-		/* The xdp_buff was in the UMEM and was copied into a newly
-		 * allocated page. The UMEM page was returned via the ZCA, and
-		 * this new page has to be mapped at this point and has to be
-		 * unmapped and returned via xdp_return_frame on completion.
-		 */
-
-		/* Prevent double recycling of the UMEM page. Even in case this
-		 * function returns false, the xdp_buff shouldn't be recycled,
-		 * as it was already done in xdp_convert_zc_to_xdp_frame.
-		 */
-		__set_bit(MLX5E_RQ_FLAG_XDP_XMIT, rq->flags); /* non-atomic */
-
-		if (unlikely(xdptxd->has_frags))
-			return false;
-
-		dma_addr = dma_map_single(sq->pdev, xdptxd->data, xdptxd->len,
-					  DMA_TO_DEVICE);
-		if (dma_mapping_error(sq->pdev, dma_addr)) {
+		/* Conversion has already recycled the UMEM buffers. */
+		__set_bit(MLX5E_RQ_FLAG_XDP_XMIT, rq->flags);
+		if (!mlx5e_xdp_map_xmit(sq, xdpf)) {
 			xdp_return_frame(xdpf);
 			return false;
 		}
-
-		xdptxd->dma_addr = dma_addr;
-
-		if (unlikely(!INDIRECT_CALL_2(sq->xmit_xdp_frame,
-					      mlx5e_xmit_xdp_frame_mpwqe,
-					      mlx5e_xmit_xdp_frame,
-					      sq, xdptxd, 0, NULL))) {
-			dma_unmap_single(sq->pdev, dma_addr, xdptxd->len,
-					 DMA_TO_DEVICE);
-			xdp_return_frame(xdpf);
-			return false;
-		}
-
-		/* xmit_mode == MLX5E_XDP_XMIT_MODE_FRAME */
-		mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
-				     (union mlx5e_xdp_info) { .mode = MLX5E_XDP_XMIT_MODE_FRAME });
-		mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
-				     (union mlx5e_xdp_info) { .frame.xdpf = xdpf });
-		mlx5e_xdpi_fifo_push(&sq->db.xdpi_fifo,
-				     (union mlx5e_xdp_info) { .frame.dma_addr = dma_addr });
 		return true;
 	}
 
@@ -193,6 +158,7 @@ mlx5e_xmit_xdp_buff(struct mlx5e_xdpsq *sq, struct mlx5e_rq *rq,
 	 * mode.
 	 */
 
+	page = virt_to_page(xdpf->data);
 	dma_addr = page_pool_get_dma_addr(page) + offset_in_page(xdpf->data);
 	dma_sync_single_for_device(sq->pdev, dma_addr, xdptxd->len, DMA_BIDIRECTIONAL);
 
