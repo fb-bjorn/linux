@@ -350,6 +350,64 @@ struct sk_buff *mlx5e_xsk_skb_from_cqe_mpwrq_linear(struct mlx5e_rq *rq,
 	return mlx5e_xsk_construct_skb(rq, &mxbuf->xdp);
 }
 
+static struct sk_buff *mlx5e_xsk_rx_sg(struct mlx5e_rq *rq,
+				       struct mlx5e_wqe_frag_info *wi,
+				       struct mlx5_cqe64 *cqe, u32 len)
+{
+	struct mlx5e_xdp_buff *mxbuf = xsk_buff_to_mxbuf(*wi->xskp);
+	struct mlx5e_rq_frags_info *info = &rq->wqe.info;
+	struct xdp_buff *head = &mxbuf->xdp;
+	struct bpf_prog *prog;
+	struct sk_buff *skb;
+	u32 head_len;
+	int i;
+
+	head_len = info->arr[0].frag_size;
+	xsk_buff_set_size(head, head_len);
+	xsk_buff_dma_sync_for_cpu(head);
+	wi->flags |= BIT(MLX5E_WQE_FRAG_SKIP_RELEASE);
+
+	for (i = 1, len -= head_len; len; i++) {
+		u32 size = min_t(u32, len, info->arr[i].frag_size);
+		struct xdp_buff *frag = *wi[i].xskp;
+
+		wi[i].flags |= BIT(MLX5E_WQE_FRAG_SKIP_RELEASE);
+		if (unlikely(frag == head))
+			goto free_head;
+
+		xsk_buff_set_size(frag, size);
+		xsk_buff_dma_sync_for_cpu(frag);
+		if (unlikely(!xsk_buff_add_frag(head, frag)))
+			goto free_head;
+		len -= size;
+	}
+
+	mxbuf->rq = rq;
+	mxbuf->cqe = cqe;
+	net_prefetch(head->data);
+
+	prog = rcu_dereference(rq->xdp_prog);
+	if (likely(prog && mlx5e_xdp_handle(rq, prog, mxbuf))) {
+		if (__test_and_clear_bit(MLX5E_RQ_FLAG_XDP_XMIT, rq->flags))
+			return NULL;
+		goto free_head;
+	}
+
+	skb = xdp_build_skb_from_zc(head);
+	if (unlikely(!skb)) {
+		rq->stats->buff_alloc_err++;
+		goto free_head;
+	}
+
+	/* The mlx5 CQE path sets the skb protocol after processing VLAN. */
+	skb_push(skb, ETH_HLEN);
+	return skb;
+
+free_head:
+	xsk_buff_free(head);
+	return NULL;
+}
+
 struct sk_buff *mlx5e_xsk_skb_from_cqe_linear(struct mlx5e_rq *rq,
 					      struct mlx5e_wqe_frag_info *wi,
 					      struct mlx5_cqe64 *cqe,
@@ -357,6 +415,14 @@ struct sk_buff *mlx5e_xsk_skb_from_cqe_linear(struct mlx5e_rq *rq,
 {
 	struct mlx5e_xdp_buff *mxbuf = xsk_buff_to_mxbuf(*wi->xskp);
 	struct bpf_prog *prog;
+
+	if (unlikely(cqe_bcnt > rq->hw_mtu)) {
+		rq->stats->oversize_pkts_sw_drop++;
+		return NULL;
+	}
+
+	if (cqe_bcnt > rq->wqe.info.arr[0].frag_size)
+		return mlx5e_xsk_rx_sg(rq, wi, cqe, cqe_bcnt);
 
 	/* wi->offset is not used in this function, because xdp->data and the
 	 * DMA address point directly to the necessary place. Furthermore, the
