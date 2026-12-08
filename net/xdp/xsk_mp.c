@@ -78,9 +78,9 @@ enum {
 };
 
 /* The first cache lines hold what the queue NAPI uses for every packet.
- * @pend, @pend_nr, @owed, @flush, @ret_pp, @ret_nr and @fq belong to the
- * owner of the queue, see the top of this file. Setup and teardown publish
- * @xs.
+ * @pend, @pend_nr, @owed, @flush, @ret_pp, @ret_nr, @room and @fq belong
+ * to the owner of the queue, see the top of this file. Setup and teardown
+ * publish @xs.
  */
 struct xsk_mp {
 	struct xsk_mp_area xa;
@@ -104,6 +104,11 @@ struct xsk_mp {
 	 */
 	struct page_pool *ret_pp;
 	u32 ret_nr;
+	/* Descriptors that packets of one buffer may still take in this NAPI
+	 * poll before the RX ring is read again, see xsk_mp_room(). At most
+	 * zero outside a poll.
+	 */
+	int room;
 
 	struct device *dev ____cacheline_aligned_in_smp;
 	struct xsk_buff_pool *pool;
@@ -348,6 +353,7 @@ static __always_inline void xsk_mp_drop_pend(struct xsk_mp *mp,
 		if (!niov->mp_hand_off) {
 			niov->mp_hand_off = 1;
 			mp->owed++;
+			mp->room--;
 		}
 		return;
 	}
@@ -976,6 +982,7 @@ static noinline int xsk_mp_rcv(struct xsk_mp *mp, struct xdp_sock *xs,
 		__xskq_prod_reserve_desc(xs->rx, addr, len,
 					 i + 1 < n ? XDP_PKT_CONTD : 0);
 	}
+	mp->room -= n;
 
 	if (!head_desc) {
 		netmem = net_iov_to_netmem(hniov);
@@ -1006,6 +1013,29 @@ void xsk_mp_flush(struct xsk_mp *mp, struct xdp_sock *xs)
 	mp->flush = 0;
 	xsk_mp_drop_pend(mp, xs);
 	xsk_mp_flush_returned(mp);
+	mp->room = 0;
+}
+
+/* Sets &xsk_mp.room as xsk_mp_rcv() keeps room for a packet of one buffer:
+ * its descriptor, the returns the kernel owes, one for the pending chunk and
+ * one for the chunk of the packet. Reads the consumer only if the cached one
+ * leaves no room. Each descriptor and each new return that the kernel owes
+ * then takes one, while a return that it owed takes none.
+ */
+static noinline bool xsk_mp_room(struct xsk_mp *mp, struct xdp_sock *xs)
+{
+	struct xsk_queue *q = xs->rx;
+	int room;
+
+	room = (int)(q->nentries - (q->cached_prod - q->cached_cons)) -
+	       (int)mp->owed - 2;
+	if (room < 1) {
+		q->cached_cons = READ_ONCE(q->ring->consumer);
+		room = (int)(q->nentries - (q->cached_prod - q->cached_cons)) -
+		       (int)mp->owed - 2;
+	}
+	mp->room = room;
+	return room > 0;
 }
 
 /* The common packet: one RX buffer, and any metadata in front of its data
@@ -1042,12 +1072,13 @@ static bool xsk_mp_rcv_one(struct xsk_mp *mp, struct xdp_sock *xs,
 	}
 	niov = &mp->xa.area.niovs[addr >> shift];
 
-	/* Room as xsk_mp_rcv() keeps it for one buffer */
-	if (unlikely(xskq_prod_nb_free(xs->rx, mp->owed + 3) < mp->owed + 3))
+	/* Once per poll, and again when it runs out */
+	if (unlikely(mp->room < 1) && !xsk_mp_room(mp, xs))
 		return false;
 
 	xsk_mp_take_buf(mp, xs, niov);
 	__xskq_prod_reserve_desc(xs->rx, addr, len, 0);
+	mp->room--;
 	return true;
 }
 
