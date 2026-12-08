@@ -4808,13 +4808,15 @@ static noinline int xdp_redirect_xsk_mp_traced(const struct net_device *dev,
 }
 
 /* Out of line, so that the provider path of xdp_do_redirect() saves no
- * registers for it
+ * registers for it, and takes the arguments of xdp_do_redirect(), so that
+ * it moves none
  */
-static noinline int __xdp_do_redirect(struct bpf_redirect_info *ri,
-				      struct net_device *dev,
+static noinline int __xdp_do_redirect(struct net_device *dev,
 				      struct xdp_buff *xdp,
 				      const struct bpf_prog *xdp_prog)
 {
+	struct bpf_redirect_info *ri = bpf_net_ctx_get_ri();
+
 	if (ri->map_type == BPF_MAP_TYPE_XSKMAP)
 		return __xdp_do_redirect_xsk(ri, dev, xdp, xdp_prog);
 
@@ -4833,7 +4835,7 @@ int xdp_do_redirect(struct net_device *dev, struct xdp_buff *xdp,
 		return xsk_mp_redirect(xdp);
 	}
 
-	return __xdp_do_redirect(bpf_net_ctx_get_ri(), dev, xdp, xdp_prog);
+	return __xdp_do_redirect(dev, xdp, xdp_prog);
 }
 EXPORT_SYMBOL_GPL(xdp_do_redirect);
 

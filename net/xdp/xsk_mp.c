@@ -80,7 +80,7 @@ enum {
 /* The first cache lines hold what the queue NAPI uses for every packet.
  * @pend, @pend_nr, @owed, @flush, @ret_pp, @ret_nr, @room and @fq belong
  * to the owner of the queue, see the top of this file. Setup and teardown
- * publish @xs.
+ * publish @xs and @rx.
  */
 struct xsk_mp {
 	struct xsk_mp_area xa;
@@ -109,6 +109,8 @@ struct xsk_mp {
 	 * zero outside a poll.
 	 */
 	int room;
+	/* RX ring of @xs, set with it */
+	struct xsk_queue *rx;
 
 	struct device *dev ____cacheline_aligned_in_smp;
 	struct xsk_buff_pool *pool;
@@ -743,6 +745,7 @@ void xsk_mp_add_sock(struct xsk_mp *mp, struct xdp_sock *xs)
 {
 	if (xs->rx && !mp->rx_taken) {
 		mp->rx_taken = 1;
+		mp->rx = xs->rx;
 		/* The NAPI acquires the socket once it is set up */
 		smp_store_release(&mp->xs, xs);
 	}
@@ -895,9 +898,20 @@ static struct net_iov *xsk_mp_niov(struct xsk_mp *mp, netmem_ref netmem)
 	return niov;
 }
 
+/* Puts @xs on the flush list of this NAPI poll, see xsk_mp_flush() */
+static void xsk_mp_flush_add(struct xsk_mp *mp, struct xdp_sock *xs)
+{
+	/* Tracked in the provider, which is hot, rather than in the socket */
+	if (!mp->flush) {
+		mp->flush = 1;
+		list_add(&xs->flush_node, bpf_net_ctx_get_xskmap_flush_list());
+	}
+}
+
 /* Puts the buffers of a packet on the RX ring, one descriptor each, with
  * the metadata of the program in front of the first. Returns 0 if the socket
- * took them. Out of line: most packets take xsk_mp_rcv_one().
+ * took them. Out of line: most packets take the path at the top of
+ * xsk_mp_redirect().
  */
 static noinline int xsk_mp_rcv(struct xsk_mp *mp, struct xdp_sock *xs,
 			       struct xdp_buff *xdp)
@@ -988,6 +1002,7 @@ static noinline int xsk_mp_rcv(struct xsk_mp *mp, struct xdp_sock *xs,
 		netmem = net_iov_to_netmem(hniov);
 		page_pool_put_netmem(netmem_get_pp(netmem), netmem, -1, false);
 	}
+	xsk_mp_flush_add(mp, xs);
 	return 0;
 
 drop:
@@ -1038,48 +1053,23 @@ static noinline bool xsk_mp_room(struct xsk_mp *mp, struct xdp_sock *xs)
 	return room > 0;
 }
 
-/* The common packet: one RX buffer, and any metadata in front of its data
- * in the same chunk. Touches no shared info, and the net_iovs only once
- * per run of a chunk, when a run ends and the next starts. Returns false
- * for the general path, which also accounts for drops.
+/* A packet of one buffer that starts a run of its chunk, the first of a
+ * NAPI poll, or one that finds the room counted out. Out of line, so that
+ * xsk_mp_redirect() calls nothing.
  */
-static bool xsk_mp_rcv_one(struct xsk_mp *mp, struct xdp_sock *xs,
-			   struct xdp_buff *xdp)
+static noinline int xsk_mp_rcv_one(struct xsk_mp *mp, struct xdp_sock *xs,
+				   struct xdp_buff *xdp, struct net_iov *niov,
+				   u64 addr, u32 len)
 {
-	unsigned int shift = mp->xa.shift;
-	struct net_iov *niov;
-	u64 addr;
-	u32 len;
-
-	if (xdp_buff_has_frags(xdp))
-		return false;
-
-	/* One chunk holds the buffer: its first and last byte share an index */
-	addr = (u8 *)xdp->data - (u8 *)mp->xa.vaddr;
-	len = xdp->data_end - xdp->data;
-	if (addr >= mp->xa.vsize || !len ||
-	    (addr ^ (addr + len - 1)) >> shift)
-		return false;
-
-	/* Metadata of the program sits in front of the data, in the same
-	 * chunk, so a buffer that carries it needs nothing else
-	 */
-	if (xdp->data_meta < xdp->data) {
-		u64 metalen = (u8 *)xdp->data - (u8 *)xdp->data_meta;
-
-		if (metalen > (addr & (BIT_ULL(shift) - 1)))
-			return false;
-	}
-	niov = &mp->xa.area.niovs[addr >> shift];
-
 	/* Once per poll, and again when it runs out */
-	if (unlikely(mp->room < 1) && !xsk_mp_room(mp, xs))
-		return false;
+	if (mp->room < 1 && !xsk_mp_room(mp, xs))
+		return xsk_mp_rcv(mp, xs, xdp);
 
 	xsk_mp_take_buf(mp, xs, niov);
 	__xskq_prod_reserve_desc(xs->rx, addr, len, 0);
 	mp->room--;
-	return true;
+	xsk_mp_flush_add(mp, xs);
+	return 0;
 }
 
 /**
@@ -1092,15 +1082,24 @@ static bool xsk_mp_rcv_one(struct xsk_mp *mp, struct xdp_sock *xs,
  * AF_XDP provider buffers. The redirect of a buffer that the kfunc did
  * not mark consumes the redirect info.
  *
+ * Most packets are one buffer in the chunk of the packet before them, with
+ * room on the RX ring counted for them in this NAPI poll. Their path calls
+ * nothing, so it saves no registers, and touches only the provider, the RX
+ * ring and the buffer, and the redirect info for an XSKMAP. Everything else
+ * goes out of line.
+ *
  * Context: the queue NAPI, from xdp_do_redirect().
  * Return: 0 if the socket took the buffer.
  */
 int xsk_mp_redirect(struct xdp_buff *xdp)
 {
 	struct xsk_mp_area *xa = xdp->rxq->xsk_area;
+	struct net_iov *niov;
 	struct xdp_sock *xs;
+	unsigned int shift;
 	struct xsk_mp *mp;
-	int err;
+	u64 addr, last;
+	u32 len;
 
 	/* Set for every queue with an AF_XDP memory provider, see
 	 * PP_FLAG_ALLOW_XSK_NETMEM
@@ -1118,7 +1117,7 @@ int xsk_mp_redirect(struct xdp_buff *xdp)
 
 		ri->map_id = 0;
 		ri->map_type = BPF_MAP_TYPE_UNSPEC;
-		if (map_type != BPF_MAP_TYPE_XSKMAP)
+		if (unlikely(map_type != BPF_MAP_TYPE_XSKMAP))
 			return -EOPNOTSUPP;
 		/* An XSKMAP entry is never NULL */
 		if (unlikely(xs != fwd))
@@ -1127,16 +1126,37 @@ int xsk_mp_redirect(struct xdp_buff *xdp)
 		return -EINVAL;
 	}
 
-	if (!xsk_mp_rcv_one(mp, xs, xdp)) {
-		err = xsk_mp_rcv(mp, xs, xdp);
-		if (err)
-			return err;
-	}
+	if (unlikely(xdp_buff_has_frags(xdp)))
+		return xsk_mp_rcv(mp, xs, xdp);
 
-	/* Tracked in the provider, which is hot, rather than in the socket */
-	if (!mp->flush) {
-		mp->flush = 1;
-		list_add(&xs->flush_node, bpf_net_ctx_get_xskmap_flush_list());
-	}
+	/* One chunk holds the buffer: its first and last byte share an
+	 * index. The last byte of an empty buffer wraps to 4 GiB on, past
+	 * the largest chunk.
+	 */
+	shift = mp->xa.shift;
+	addr = (u8 *)xdp->data - (u8 *)mp->xa.vaddr;
+	len = xdp->data_end - xdp->data;
+	last = addr + (u32)(len - 1);
+	if (unlikely(addr >= mp->xa.vsize || (addr ^ last) >> shift))
+		return xsk_mp_rcv(mp, xs, xdp);
+
+	/* Metadata of the program sits in front of the data, in the same
+	 * chunk, so a buffer that carries it needs nothing else
+	 */
+	if (unlikely(xdp->data_meta < xdp->data &&
+		     (u8 *)xdp->data - (u8 *)xdp->data_meta >
+		     (addr & (BIT_ULL(shift) - 1))))
+		return xsk_mp_rcv(mp, xs, xdp);
+
+	niov = &mp->xa.area.niovs[addr >> shift];
+	if (unlikely(niov != mp->pend || mp->room < 1))
+		return xsk_mp_rcv_one(mp, xs, xdp, niov, addr, len);
+
+	/* The run goes on. Counted room means that the socket is on the
+	 * flush list of this poll.
+	 */
+	mp->pend_nr++;
+	mp->room--;
+	__xskq_prod_reserve_desc(mp->rx, addr, len, 0);
 	return 0;
 }
