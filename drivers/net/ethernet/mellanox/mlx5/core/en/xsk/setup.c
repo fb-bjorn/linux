@@ -56,7 +56,7 @@ bool mlx5e_validate_xsk_param(struct mlx5e_params *params,
 static int mlx5e_init_xsk_rq(struct mlx5e_channel *c,
 			     struct mlx5e_params *params,
 			     struct xsk_buff_pool *pool,
-			     struct mlx5e_xsk_param *xsk,
+			     struct mlx5e_rq_opt_param *rqo,
 			     struct mlx5e_rq *rq)
 {
 	struct mlx5_core_dev *mdev = c->mdev;
@@ -79,7 +79,7 @@ static int mlx5e_init_xsk_rq(struct mlx5e_channel *c,
 	rq->stats        = &c->priv->channel_stats[c->ix]->xskrq;
 	rq->ptp_cyc2time = mlx5_rq_ts_translator(mdev);
 	rq_xdp_ix        = c->ix;
-	err = mlx5e_rq_set_handlers(rq, params, xsk);
+	err = mlx5e_rq_set_handlers(rq, params, rqo);
 	if (err)
 		return err;
 
@@ -97,7 +97,7 @@ static int mlx5e_open_xsk_rq(struct mlx5e_channel *c,
 	struct mlx5e_rq *xskrq = &c->xskrq;
 	int err;
 
-	err = mlx5e_init_xsk_rq(c, params, pool, rqo->xsk, xskrq);
+	err = mlx5e_init_xsk_rq(c, params, pool, rqo, xskrq);
 	if (err)
 		return err;
 

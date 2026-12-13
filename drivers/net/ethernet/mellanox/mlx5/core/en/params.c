@@ -303,13 +303,63 @@ static u32 mlx5e_rx_get_linear_stride_sz(struct mlx5_core_dev *mdev,
 	return roundup_pow_of_two(sz);
 }
 
+static bool mlx5e_verify_rx_mpwqe_strides(struct mlx5_core_dev *mdev,
+					  u8 log_stride_sz, u8 log_num_strides,
+					  u8 page_shift,
+					  enum mlx5e_mpwrq_umr_mode umr_mode);
+
+/* A linear stride holds the headroom, the frame and the shared info of the
+ * skb that XDP_PASS builds around the frame. AF_XDP provider buffers never
+ * become skbs, and the kernel keeps their shared info elsewhere, see
+ * XDP_FLAGS_SINFO_EXT. Where the regular layout is linear, an RQ that an
+ * AF_XDP memory provider backs has strides of the headroom and the frame,
+ * so two frames share a 4 KiB page at MTU 1500. Where it is nonlinear,
+ * such an RQ keeps the packed nonlinear layout of plain XDP: a linear
+ * stride per packet would waste most of a large page on small packets.
+ */
+static bool mlx5e_rx_mpwqe_xsk_mp_linear(struct mlx5_core_dev *mdev,
+					 struct mlx5e_params *params,
+					 struct mlx5e_rq_opt_param *rqo)
+{
+	u8 page_shift, log_stride_sz, log_wqe_sz;
+	enum mlx5e_mpwrq_umr_mode umr_mode;
+
+	if (!rqo || !rqo->xsk_mp || rqo->xsk ||
+	    !mlx5e_rx_is_linear_skb(mdev, params, rqo))
+		return false;
+
+	umr_mode = mlx5e_mpwrq_umr_mode(mdev, rqo);
+	page_shift = mlx5e_mpwrq_page_shift(mdev, rqo);
+	log_stride_sz = order_base_2(mlx5e_get_linear_rq_headroom(params, rqo) +
+				     MLX5E_SW2HW_MTU(params, params->sw_mtu));
+	log_wqe_sz = mlx5e_mpwrq_log_wqe_sz(mdev, page_shift, umr_mode);
+	if (log_stride_sz > log_wqe_sz)
+		return false;
+
+	return mlx5e_verify_rx_mpwqe_strides(mdev, log_stride_sz,
+					     log_wqe_sz - log_stride_sz,
+					     page_shift, umr_mode);
+}
+
+static u32 mlx5e_mpwqe_linear_stride_sz(struct mlx5_core_dev *mdev,
+					struct mlx5e_params *params,
+					struct mlx5e_rq_opt_param *rqo)
+{
+	u16 headroom = mlx5e_get_linear_rq_headroom(params, rqo);
+	u32 hw_mtu = MLX5E_SW2HW_MTU(params, params->sw_mtu);
+
+	if (mlx5e_rx_mpwqe_xsk_mp_linear(mdev, params, rqo))
+		return roundup_pow_of_two(headroom + hw_mtu);
+
+	return mlx5e_rx_get_linear_stride_sz(mdev, params, rqo, true);
+}
+
 static u8 mlx5e_mpwqe_log_pkts_per_wqe(struct mlx5_core_dev *mdev,
 				       struct mlx5e_params *params,
 				       struct mlx5e_rq_opt_param *rqo)
 {
+	u32 linear_stride_sz = mlx5e_mpwqe_linear_stride_sz(mdev, params, rqo);
 	enum mlx5e_mpwrq_umr_mode umr_mode = mlx5e_mpwrq_umr_mode(mdev, rqo);
-	u32 linear_stride_sz =
-		mlx5e_rx_get_linear_stride_sz(mdev, params, rqo, true);
 	u8 page_shift = mlx5e_mpwrq_page_shift(mdev, rqo);
 
 	return mlx5e_mpwrq_log_wqe_sz(mdev, page_shift, umr_mode) -
@@ -392,6 +442,9 @@ bool mlx5e_rx_mpwqe_is_linear_skb(struct mlx5_core_dev *mdev,
 	u8 log_stride_sz;
 	u8 log_wqe_sz;
 
+	if (mlx5e_rx_mpwqe_xsk_mp_linear(mdev, params, rqo))
+		return true;
+
 	if (!mlx5e_rx_is_linear_skb(mdev, params, rqo))
 		return false;
 
@@ -447,8 +500,8 @@ u8 mlx5e_mpwqe_get_log_stride_size(struct mlx5_core_dev *mdev,
 				   struct mlx5e_rq_opt_param *rqo)
 {
 	if (mlx5e_rx_mpwqe_is_linear_skb(mdev, params, rqo))
-		return order_base_2(mlx5e_rx_get_linear_stride_sz(mdev, params,
-								  rqo, true));
+		return order_base_2(mlx5e_mpwqe_linear_stride_sz(mdev, params,
+								 rqo));
 
 	return MLX5_MPWRQ_DEF_LOG_STRIDE_SZ(mdev);
 }
