@@ -78,9 +78,9 @@ enum {
 };
 
 /* The first cache lines hold what the queue NAPI uses for every packet.
- * @pend, @pend_nr, @owed, @flush, @ret_pp, @ret_nr, @room and @fq belong
- * to the owner of the queue, see the top of this file. Setup and teardown
- * publish @xs and @rx.
+ * @pend, @pend_nr, @owed, @flush, @ret_pp, @ret_nr, @room, @head, @head_nr
+ * and @fq belong to the owner of the queue, see the top of this file. Setup
+ * and teardown publish @xs and @rx.
  */
 struct xsk_mp {
 	struct xsk_mp_area xa;
@@ -111,6 +111,11 @@ struct xsk_mp {
 	int room;
 	/* RX ring of @xs, set with it */
 	struct xsk_queue *rx;
+	/* Chunk of the last empty heads that stayed in the kernel in this
+	 * NAPI poll, and their number, see xsk_mp_put_head()
+	 */
+	struct net_iov *head;
+	u32 head_nr;
 
 	struct device *dev ____cacheline_aligned_in_smp;
 	struct xsk_buff_pool *pool;
@@ -908,6 +913,39 @@ static void xsk_mp_flush_add(struct xsk_mp *mp, struct xdp_sock *xs)
 	}
 }
 
+/* Drops the references of the empty heads of one chunk together */
+static void xsk_mp_head_end(struct xsk_mp *mp)
+{
+	struct net_iov *niov = mp->head;
+	netmem_ref netmem;
+
+	if (!niov)
+		return;
+	mp->head = NULL;
+	netmem = net_iov_to_netmem(niov);
+	if (!page_pool_unref_netmem(netmem, mp->head_nr))
+		page_pool_put_unrefed_netmem(netmem_get_pp(netmem), netmem, -1,
+					     true);
+}
+
+/* An empty head without metadata holds nothing the socket wants and stays
+ * in the kernel. A driver that carves such heads out of a chunk, as mlx5
+ * does for a nonlinear RQ, does so in order, so the heads of a run of
+ * packets share a chunk. Drop their references at once, at the next chunk
+ * or at the end of the NAPI poll. The chunk goes back to userspace
+ * only if a head of it reached the socket, see xsk_mp_drop_pend(), and to
+ * its page pool otherwise.
+ */
+static void xsk_mp_put_head(struct xsk_mp *mp, struct net_iov *niov)
+{
+	if (niov != mp->head) {
+		xsk_mp_head_end(mp);
+		mp->head = niov;
+		mp->head_nr = 0;
+	}
+	mp->head_nr++;
+}
+
 /* Puts the buffers of a packet on the RX ring, one descriptor each, with
  * the metadata of the program in front of the first. Returns 0 if the socket
  * took them. Out of line: most packets take the path at the top of
@@ -922,7 +960,6 @@ static noinline int xsk_mp_rcv(struct xsk_mp *mp, struct xdp_sock *xs,
 	struct net_iov *niov, *hniov;
 	const skb_frag_t *frag;
 	u64 addr, off, size;
-	netmem_ref netmem;
 	u32 metalen = 0;
 	bool head_desc;
 
@@ -998,10 +1035,8 @@ static noinline int xsk_mp_rcv(struct xsk_mp *mp, struct xdp_sock *xs,
 	}
 	mp->room -= n;
 
-	if (!head_desc) {
-		netmem = net_iov_to_netmem(hniov);
-		page_pool_put_netmem(netmem_get_pp(netmem), netmem, -1, false);
-	}
+	if (!head_desc)
+		xsk_mp_put_head(mp, hniov);
 	xsk_mp_flush_add(mp, xs);
 	return 0;
 
@@ -1024,6 +1059,8 @@ drop:
  */
 void xsk_mp_flush(struct xsk_mp *mp, struct xdp_sock *xs)
 {
+	/* A chunk that this hands back shows with this flush */
+	xsk_mp_head_end(mp);
 	/* __xsk_map_flush() takes the socket off the flush list */
 	mp->flush = 0;
 	xsk_mp_drop_pend(mp, xs);
