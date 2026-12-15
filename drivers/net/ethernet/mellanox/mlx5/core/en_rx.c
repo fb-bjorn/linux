@@ -531,14 +531,17 @@ err_free:
 static void
 mlx5e_add_skb_shared_info_frag(struct mlx5e_rq *rq, struct skb_shared_info *sinfo,
 			       struct xdp_buff *xdp, struct mlx5e_frag_page *frag_page,
-			       u32 frag_offset, u32 len)
+			       u32 frag_offset, u32 len, bool sync)
 {
 	netmem_ref netmem = frag_page->netmem;
 	skb_frag_t *frag;
 
 	dma_addr_t addr = page_pool_get_dma_addr_netmem(netmem);
 
-	dma_sync_single_for_cpu(rq->pdev, addr + frag_offset, len, rq->buff.map_dir);
+	/* The caller asks the device once per packet */
+	if (sync)
+		__dma_sync_single_for_cpu(rq->pdev, addr + frag_offset, len,
+					  rq->buff.map_dir);
 	if (!xdp_buff_has_frags(xdp)) {
 		/* Init on the first fragment to avoid cold cache access
 		 * when possible.
@@ -1655,6 +1658,7 @@ mlx5e_skb_from_cqe_nonlinear(struct mlx5e_rq *rq, struct mlx5e_wqe_frag_info *wi
 	struct sk_buff *skb;
 	dma_addr_t addr;
 	u32 truesize;
+	bool sync;
 	void *va;
 
 	frag_page = wi->frag_page;
@@ -1671,6 +1675,7 @@ mlx5e_skb_from_cqe_nonlinear(struct mlx5e_rq *rq, struct mlx5e_wqe_frag_info *wi
 	mlx5e_fill_mxbuf(rq, cqe, va, rx_headroom, rq->buff.frame0_sz,
 			 frag_consumed_bytes, mxbuf);
 	sinfo = xdp_get_shared_info_from_buff(&mxbuf->xdp);
+	sync = dma_dev_need_sync(rq->pdev);
 	truesize = 0;
 
 	cqe_bcnt -= frag_consumed_bytes;
@@ -1684,7 +1689,7 @@ mlx5e_skb_from_cqe_nonlinear(struct mlx5e_rq *rq, struct mlx5e_wqe_frag_info *wi
 
 		mlx5e_add_skb_shared_info_frag(rq, sinfo, &mxbuf->xdp,
 					       frag_page, wi->offset,
-					       frag_consumed_bytes);
+					       frag_consumed_bytes, sync);
 		truesize += frag_info->frag_stride;
 
 		cqe_bcnt -= frag_consumed_bytes;
@@ -1966,6 +1971,7 @@ mlx5e_skb_from_cqe_mpwrq_nonlinear(struct mlx5e_rq *rq, struct mlx5e_mpw_info *w
 	u16 linear_data_len;
 	u16 linear_hr;
 	u16 headlen;
+	bool sync;
 
 	if (unlikely(cqe_bcnt > rq->hw_mtu)) {
 		u8 lro_num_seg = get_cqe_lro_num_seg(cqe);
@@ -2032,6 +2038,7 @@ mlx5e_skb_from_cqe_mpwrq_nonlinear(struct mlx5e_rq *rq, struct mlx5e_mpw_info *w
 			 linear_data_len, mxbuf);
 
 	sinfo = xdp_get_shared_info_from_buff(&mxbuf->xdp);
+	sync = dma_dev_need_sync(rq->pdev);
 
 	/* With a program only XDP_PASS needs the truesize, see below */
 	while (prog && byte_cnt) {
@@ -2039,7 +2046,7 @@ mlx5e_skb_from_cqe_mpwrq_nonlinear(struct mlx5e_rq *rq, struct mlx5e_mpw_info *w
 			min_t(u32, page_size - frag_offset, byte_cnt);
 		mlx5e_add_skb_shared_info_frag(rq, sinfo, &mxbuf->xdp,
 					       frag_page, frag_offset,
-					       pg_consumed_bytes);
+					       pg_consumed_bytes, sync);
 		byte_cnt -= pg_consumed_bytes;
 		frag_offset = 0;
 		frag_page++;
@@ -2057,7 +2064,7 @@ mlx5e_skb_from_cqe_mpwrq_nonlinear(struct mlx5e_rq *rq, struct mlx5e_mpw_info *w
 
 		mlx5e_add_skb_shared_info_frag(rq, sinfo, &mxbuf->xdp,
 					       frag_page, frag_offset,
-					       pg_consumed_bytes);
+					       pg_consumed_bytes, sync);
 		byte_cnt -= pg_consumed_bytes;
 		frag_offset = 0;
 		frag_page++;
