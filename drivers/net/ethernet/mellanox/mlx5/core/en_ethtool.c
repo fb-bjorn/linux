@@ -378,6 +378,8 @@ void mlx5e_ethtool_get_ringparam(struct mlx5e_priv *priv,
 
 	kernel_param->hds_thresh = 0;
 	kernel_param->hds_thresh_max = 0;
+	kernel_param->rx_buf_len = priv->channels.params.rx_page_size ?:
+				   PAGE_SIZE;
 }
 
 static void mlx5e_get_ringparam(struct net_device *dev,
@@ -476,6 +478,39 @@ unlock:
 	return err;
 }
 
+/* Memory providers bring their own page size, see mlx5e_open_channels()
+ * and mlx5e_queue_mem_alloc()
+ */
+static int mlx5e_ethtool_set_rx_buf_len(struct mlx5e_priv *priv, u32 len,
+					struct netlink_ext_ack *extack)
+{
+	struct mlx5e_params new_params;
+	int err;
+
+	if (len == (priv->channels.params.rx_page_size ?: PAGE_SIZE))
+		return 0;
+
+	if (!is_power_of_2(len) || len < PAGE_SIZE ||
+	    len > mlx5e_mpwrq_max_page_size(priv->mdev)) {
+		NL_SET_ERR_MSG_FMT_MOD(extack,
+				       "rx-buf-len %u not a power of two in [%lu, %u]",
+				       len, PAGE_SIZE,
+				       mlx5e_mpwrq_max_page_size(priv->mdev));
+		return -EINVAL;
+	}
+
+	mutex_lock(&priv->state_lock);
+	new_params = priv->channels.params;
+	new_params.rx_page_size = len == PAGE_SIZE ? 0 : len;
+	err = mlx5e_validate_params(priv->mdev, &new_params);
+	if (!err)
+		err = mlx5e_safe_switch_params(priv, &new_params, NULL, NULL,
+					       true);
+	mutex_unlock(&priv->state_lock);
+
+	return err;
+}
+
 static int mlx5e_set_ringparam(struct net_device *dev,
 			       struct ethtool_ringparam *param,
 			       struct kernel_ethtool_ringparam *kernel_param,
@@ -490,6 +525,11 @@ static int mlx5e_set_ringparam(struct net_device *dev,
 		return -EINVAL;
 
 	err = mlx5e_ethtool_set_ringparam(priv, param, extack);
+	if (err)
+		return err;
+
+	err = mlx5e_ethtool_set_rx_buf_len(priv, kernel_param->rx_buf_len,
+					   extack);
 	if (err)
 		return err;
 
@@ -2754,7 +2794,8 @@ const struct ethtool_ops mlx5e_ethtool_ops = {
 				     ETHTOOL_COALESCE_USE_CQE,
 	.supported_input_xfrm = RXH_XFRM_SYM_OR_XOR,
 	.supported_ring_params = ETHTOOL_RING_USE_TCP_DATA_SPLIT |
-				 ETHTOOL_RING_USE_HDS_THRS,
+				 ETHTOOL_RING_USE_HDS_THRS |
+				 ETHTOOL_RING_USE_RX_BUF_LEN,
 	.rxfh_indir_space = MLX5E_MAX_INDIR_RQT_SIZE,
 	.get_drvinfo       = mlx5e_get_drvinfo,
 	.get_link          = ethtool_op_get_link,

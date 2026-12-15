@@ -318,6 +318,10 @@ struct mlx5e_params {
 	struct mlx5e_xsk *xsk;
 	unsigned int sw_mtu;
 	int hard_mtu;
+	/* Page size of striding RQs without a memory provider, 0 for
+	 * PAGE_SIZE
+	 */
+	u32 rx_page_size;
 	bool ptp_rx;
 	__be32 terminate_lkey_be;
 };

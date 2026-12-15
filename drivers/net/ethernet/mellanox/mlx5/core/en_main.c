@@ -3039,6 +3039,11 @@ int mlx5e_open_channels(struct mlx5e_priv *priv,
 		if (netif_rxq_has_unreadable_mp(priv->netdev, i)) {
 			netdev_queue_config(priv->netdev, i, &qcfg);
 			q = &qcfg;
+		} else if (chs->params.rx_page_size) {
+			qcfg = (struct netdev_queue_config) {
+				.rx_page_size = chs->params.rx_page_size,
+			};
+			q = &qcfg;
 		}
 
 		err = mlx5e_open_channel(priv, i, &chs->params, q,
@@ -5994,6 +5999,7 @@ static int mlx5e_queue_mem_alloc(struct net_device *dev,
 	struct mlx5e_priv *priv = netdev_priv(dev);
 	struct mlx5e_channels *chs = &priv->channels;
 	struct mlx5e_params params = chs->params;
+	struct netdev_queue_config rbl_qcfg;
 	int err;
 
 	mutex_lock(&priv->state_lock);
@@ -6020,6 +6026,16 @@ static int mlx5e_queue_mem_alloc(struct net_device *dev,
 		netdev_err(priv->netdev, "High order pages are supported only in Zero-Copy mode\n");
 		err = -EINVAL;
 		goto unlock;
+	}
+
+	/* rx-buf-len sets the page size of queues without a memory provider
+	 * only. A provider's buffers have the size it asked for, or PAGE_SIZE.
+	 */
+	if (params.rx_page_size &&
+	    !netif_rxq_has_unreadable_mp(dev, queue_index)) {
+		rbl_qcfg = *qcfg;
+		rbl_qcfg.rx_page_size = params.rx_page_size;
+		qcfg = &rbl_qcfg;
 	}
 
 	err = mlx5e_open_channel(priv, queue_index, &params, qcfg, NULL,
