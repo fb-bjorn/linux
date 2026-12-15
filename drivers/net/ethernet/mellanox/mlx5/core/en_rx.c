@@ -2033,6 +2033,18 @@ mlx5e_skb_from_cqe_mpwrq_nonlinear(struct mlx5e_rq *rq, struct mlx5e_mpw_info *w
 
 	sinfo = xdp_get_shared_info_from_buff(&mxbuf->xdp);
 
+	/* With a program only XDP_PASS needs the truesize, see below */
+	while (prog && byte_cnt) {
+		pg_consumed_bytes =
+			min_t(u32, page_size - frag_offset, byte_cnt);
+		mlx5e_add_skb_shared_info_frag(rq, sinfo, &mxbuf->xdp,
+					       frag_page, frag_offset,
+					       pg_consumed_bytes);
+		byte_cnt -= pg_consumed_bytes;
+		frag_offset = 0;
+		frag_page++;
+	}
+
 	while (byte_cnt) {
 		/* Non-linear mode, hence non-XSK, which always uses PAGE_SIZE. */
 		pg_consumed_bytes =
@@ -2072,6 +2084,10 @@ mlx5e_skb_from_cqe_mpwrq_nonlinear(struct mlx5e_rq *rq, struct mlx5e_mpw_info *w
 			return NULL; /* page/packet was consumed by XDP */
 		}
 
+		/* The packet starts at a stride, so its fragments take whole
+		 * strides
+		 */
+		truesize = ALIGN(cqe_bcnt, BIT(rq->mpwqe.log_stride_sz));
 		new_nr_frags = sinfo->nr_frags;
 		nr_frags_free = old_nr_frags - new_nr_frags;
 		if (unlikely(nr_frags_free))
