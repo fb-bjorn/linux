@@ -1109,6 +1109,36 @@ static noinline int xsk_mp_rcv_one(struct xsk_mp *mp, struct xdp_sock *xs,
 	return 0;
 }
 
+/* A packet with an empty head in the UMEM, no metadata and its data in
+ * @frag, the only fragment, as mlx5 builds for a nonlinear RQ, is one
+ * buffer to the socket. It takes the path of a packet of one buffer, see
+ * xsk_mp_rcv_one(), and its head stays in the kernel. Out of line, as
+ * xsk_mp_rcv_one().
+ */
+static noinline int xsk_mp_rcv_frag(struct xsk_mp *mp, struct xdp_sock *xs,
+				    struct xdp_buff *xdp,
+				    const skb_frag_t *frag)
+{
+	unsigned int shift = mp->xa.shift;
+	struct net_iov *niov;
+	u64 off, addr;
+
+	off = (u8 *)xdp->data - (u8 *)mp->xa.vaddr;
+	if (unlikely(off >= mp->xa.vsize))
+		return xsk_mp_rcv(mp, xs, xdp);
+	niov = xsk_mp_niov(mp, skb_frag_netmem(frag));
+	if (unlikely(!niov) || (mp->room < 1 && !xsk_mp_room(mp, xs)))
+		return xsk_mp_rcv(mp, xs, xdp);
+
+	addr = ((u64)(niov - mp->xa.area.niovs) << shift) + skb_frag_off(frag);
+	xsk_mp_take_buf(mp, xs, niov);
+	__xskq_prod_reserve_desc(xs->rx, addr, skb_frag_size(frag), 0);
+	mp->room--;
+	xsk_mp_flush_add(mp, xs);
+	xsk_mp_put_head(mp, &mp->xa.area.niovs[off >> shift]);
+	return 0;
+}
+
 /**
  * xsk_mp_redirect - deliver an AF_XDP provider buffer to a socket of its queue
  * @xdp: AF_XDP provider buffer, see xdp_buff_is_xsk_umem()
@@ -1163,8 +1193,15 @@ int xsk_mp_redirect(struct xdp_buff *xdp)
 		return -EINVAL;
 	}
 
-	if (unlikely(xdp_buff_has_frags(xdp)))
+	if (unlikely(xdp_buff_has_frags(xdp))) {
+		struct skb_shared_info *sinfo;
+
+		sinfo = xdp_get_shared_info_from_buff(xdp);
+		if (sinfo->nr_frags == 1 && xdp->data == xdp->data_end &&
+		    xdp->data_meta >= xdp->data)
+			return xsk_mp_rcv_frag(mp, xs, xdp, &sinfo->frags[0]);
 		return xsk_mp_rcv(mp, xs, xdp);
+	}
 
 	/* One chunk holds the buffer: its first and last byte share an
 	 * index. The last byte of an empty buffer wraps to 4 GiB on, past
